@@ -314,6 +314,14 @@ const PUBLICOS: Record<string, (q: any) => any> = {
   "seletiva-inscritos": (q) => q.eq("seletiva_status", "inscrito"),
   "seletiva-interessados": (q) => q.not("seletiva_status", "is", null).neq("seletiva_status", "matriculado"),
   matriculados: (q) => q.eq("seletiva_status", "matriculado"),
+  // Soma acumulada (supabase-contact-interesse.sql): não perde quem mudou de
+  // assunto. Matrícula = Seletiva + Matrícula, sem quem já se matriculou.
+  "interessados-matricula": (q) =>
+    q.or("interesse_matricula.is.true,seletiva_status.not.is.null")
+      .or("seletiva_status.is.null,seletiva_status.neq.matriculado"),
+  "interessados-eixo": (q) =>
+    q.or("interesse_eixo.is.true,tag.eq.eixo")
+      .or("seletiva_status.is.null,seletiva_status.neq.matriculado"),
   "tag-matricula": (q) => q.eq("tag", "matricula"),
   "tag-rematricula": (q) => q.eq("tag", "rematricula"),
   "tag-eixo": (q) => q.eq("tag", "eixo"),

@@ -1,5 +1,6 @@
 import { getSupabase } from "../db/supabase-client";
 import { logger } from "../logger";
+import { interesseDaTag } from "../kb/contact-tags";
 
 export interface MediaFields {
   media_type?: string;
@@ -204,6 +205,19 @@ export class StateRepository {
       .eq("wa_id", waId);
     if (error && error.code !== "PGRST204") {
       logger.warn({ error, waId, tag }, "Falha ao salvar tag do contato (nao critico)");
+    }
+    // Interesse acumulado: a tag acima é trocada na próxima mensagem, este
+    // só liga. Update separado pra a tag não falhar junto se a coluna faltar.
+    const coluna = interesseDaTag(tag);
+    if (coluna) {
+      const { error: errInt } = await supabase
+        .from("contacts")
+        .update({ [coluna]: true })
+        .eq("wa_id", waId)
+        .eq(coluna, false);
+      if (errInt && !SCHEMA_MISSING.has(errInt.code ?? "")) {
+        logger.warn({ error: errInt, waId, coluna }, "Falha ao marcar interesse do contato (nao critico)");
+      }
     }
   }
 

@@ -87,6 +87,20 @@ export function classifyContactTag(text: string): ContactTag | null {
 }
 
 /**
+ * Coluna de INTERESSE ACUMULADO que uma tag liga (supabase-contact-interesse.sql).
+ * Diferente da tag, nunca desliga: é a soma "todo mundo que já quis".
+ *   seletiva + matricula → Interessados em Matrícula
+ *   eixo                 → Interessados em Eixo
+ */
+export type InteresseColuna = "interesse_matricula" | "interesse_eixo";
+
+export function interesseDaTag(tag: string | null | undefined): InteresseColuna | null {
+  if (tag === "seletiva" || tag === "matricula") return "interesse_matricula";
+  if (tag === "eixo") return "interesse_eixo";
+  return null;
+}
+
+/**
  * Tag de UNIDADE de interesse a partir do nome de unidade detectado
  * (reaproveita detectUnit do intent-router). Abreviações do selo:
  *   AM = Augusto Montenegro · BC = Batista Campos · CN = Cidade Nova

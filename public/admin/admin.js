@@ -566,6 +566,12 @@ const TEMPLATE_AUDIENCIAS = [
     ['seletiva-inscritos', 'Seletiva · inscritos que não fizeram a prova', q => q.eq('seletiva_status', 'inscrito')],
     ['seletiva-interessados', 'Seletiva · todos os interessados', q => q.not('seletiva_status', 'is', null).neq('seletiva_status', 'matriculado')],
     ['matriculados', 'Matriculados 2027', q => q.eq('seletiva_status', 'matriculado')],
+    ['interessados-matricula', 'Interessados em Matrícula (Seletiva + Matrícula)', q => q
+        .or('interesse_matricula.is.true,seletiva_status.not.is.null')
+        .or('seletiva_status.is.null,seletiva_status.neq.matriculado')],
+    ['interessados-eixo', 'Interessados em Eixo', q => q
+        .or('interesse_eixo.is.true,tag.eq.eixo')
+        .or('seletiva_status.is.null,seletiva_status.neq.matriculado')],
     ['tag-matricula', 'Tag Matrícula', q => q.eq('tag', 'matricula')],
     ['tag-rematricula', 'Tag Rematrícula', q => q.eq('tag', 'rematricula')],
     ['tag-eixo', 'Tag Eixo', q => q.eq('tag', 'eixo')],

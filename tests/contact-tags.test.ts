@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { classifyContactTag, unitAbbrev } from "../src/kb/contact-tags";
+import { classifyContactTag, unitAbbrev, interesseDaTag } from "../src/kb/contact-tags";
 import { detectUnit } from "../src/worker/intent-router";
 
 describe("classifyContactTag: matrícula EXPLÍCITA", () => {
@@ -149,4 +149,21 @@ describe("detectUnit: primeiro nome da unidade (resposta curta)", () => {
     expect(detectUnit("em que cidade fica a escola de vocês?")).toBeUndefined());
   it("'meu filho Augusto quer estudar aí' NÃO vira Augusto Montenegro", () =>
     expect(detectUnit("meu filho Augusto quer estudar aí no ano que vem")).toBeUndefined());
+});
+
+describe("interesseDaTag: soma acumulada (Interessados em Matrícula / Eixo)", () => {
+  it("seletiva → interesse_matricula", () => expect(interesseDaTag("seletiva")).toBe("interesse_matricula"));
+  it("matricula → interesse_matricula", () => expect(interesseDaTag("matricula")).toBe("interesse_matricula"));
+  it("eixo → interesse_eixo", () => expect(interesseDaTag("eixo")).toBe("interesse_eixo"));
+  it("rematricula/esporte/vazio → nada", () => {
+    expect(interesseDaTag("rematricula")).toBeNull();
+    expect(interesseDaTag("esporte")).toBeNull();
+    expect(interesseDaTag(null)).toBeNull();
+  });
+  it("lead do Eixo que pergunta o valor depois continua no Eixo (o erro de 26/11)", () => {
+    // A tag troca pra matricula; o interesse do Eixo já ligado não desliga.
+    const ligados = new Set(["o eixo tem turma de manhã?", "qual o valor?"]
+      .map((m) => interesseDaTag(classifyContactTag(m))).filter(Boolean));
+    expect(ligados).toEqual(new Set(["interesse_eixo", "interesse_matricula"]));
+  });
 });

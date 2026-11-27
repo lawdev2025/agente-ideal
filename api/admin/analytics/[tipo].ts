@@ -296,12 +296,12 @@ async function handleTemplates(req: VercelRequest, res: VercelResponse) {
 // e o WhatsApp limita as conversas iniciadas por 24h: a campanha anda em
 // lotes, sobrevive a fechar a aba e nunca manda duas vezes pra mesma pessoa.
 
-// Trava abaixo do teto de conversas iniciadas por 24h do número (2.000,
-// conferido no WhatsApp Manager em 19/09/2026). Os 200 de folga são pros
+// Trava abaixo do teto de conversas iniciadas por 24h do número (10.000,
+// informado pelo dono em 26/11/2026; antes era 2.000). Os 200 de folga são pros
 // templates que saem fora de campanha: eles consomem a mesma cota e não
 // entram no enviadosNasUltimas24h, que só conta linha de campanha.
 // Só suba junto com o limite do painel — estourar derruba a qualidade do número.
-const LIMITE_24H = 1800;
+const LIMITE_24H = 9800;
 const LOTE_MAX = 20;
 
 // Rótulo do público → filtro. Espelha a lista da tela (templates-audience).

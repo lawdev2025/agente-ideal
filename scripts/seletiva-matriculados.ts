@@ -44,9 +44,12 @@ async function pageAll<T>(build: (from: number, to: number) => PromiseLike<{ dat
   }
 }
 
-// Nomes dos alunos matriculados (coluna NOME_ALUNO, ou a primeira "nome…aluno").
-function lerMatriculados(files: string[]): string[] {
+// Nomes dos alunos matriculados (coluna NOME_ALUNO, ou a primeira "nome…aluno")
+// e, quando a planilha traz (GC.068: TELEFONE1..3, celular do responsável…),
+// os telefones da própria linha — casam direto, sem depender da Seletiva.
+function lerMatriculados(files: string[]): { nomes: string[]; tels: Set<string> } {
   const nomes = new Set<string>();
+  const tels = new Set<string>();
   for (const f of files) {
     let sheets;
     try { sheets = readSheets(f); } catch (e: any) { console.error(`⚠ ${e.message}`); continue; }
@@ -55,12 +58,23 @@ function lerMatriculados(files: string[]): string[] {
       const head = rows[0].map(norm);
       const i = head.findIndex((h) => h === "nome_aluno" || (h.includes("nome") && h.includes("aluno")));
       if (i < 0) { console.log(`⚠ ${name}: não achei a coluna do nome do aluno`); continue; }
+      // Só colunas de telefone com cabeçalho na linha 0 (a do nome); sem isso
+      // o palpite por conteúdo poderia pegar RA ou data.
+      const { headerRow, columns } = pickPhoneColumns(rows);
+      const colsTel = headerRow === 0 ? columns : [];
       let n = 0;
-      for (const r of rows.slice(1)) { const v = norm(r[i]); if (v) { nomes.add(v); n++; } }
-      console.log(`📄 ${name}: [${rows[0][i]}] · ${fmt(n)} alunos`);
+      const antes = tels.size;
+      for (const r of rows.slice(1)) {
+        const v = norm(r[i]);
+        if (!v) continue;
+        nomes.add(v); n++;
+        for (const c of colsTel) extractPhoneKeys(r[c]).forEach((k) => tels.add(k));
+      }
+      const telInfo = colsTel.length ? ` · ${fmt(tels.size - antes)} telefones em ${colsTel.length} colunas` : " · sem telefone";
+      console.log(`📄 ${name}: [${rows[0][i]}] · ${fmt(n)} alunos${telInfo}`);
     }
   }
-  return [...nomes];
+  return { nomes: [...nomes], tels };
 }
 
 // Inscrições: nome do aluno → telefones do responsável.
@@ -101,7 +115,7 @@ async function main() {
   const sb = getSupabase();
 
   // 1. Matriculados × inscrições, pelo nome do aluno.
-  const matriculados = lerMatriculados(files);
+  const { nomes: matriculados, tels: telsPlanilha } = lerMatriculados(files);
   const idx = indexarInscricoes();
   const inscritos = [...idx.keys()];
   const keys = new Set<string>();
@@ -121,6 +135,8 @@ async function main() {
   // Mesmo telefone com outro filho inscrito que NÃO está na lista de matriculados.
   const comIrmao = new Set<string>();
   for (const [nome, tels] of idx) if (!usados.has(nome)) tels.forEach((k) => keys.has(k) && comIrmao.add(k));
+  const pelaSeletiva = new Set(keys);
+  telsPlanilha.forEach((k) => keys.add(k));
 
   // 2. Contatos do CRM.
   const contacts = await pageAll<SeletivaContact>((a, b) =>
@@ -158,7 +174,8 @@ async function main() {
   console.log(`✅ Matriculados — resumo${dryRun ? " (DRY-RUN: nada foi gravado)" : ""}`);
   console.log(`   Alunos matriculados: ${fmt(matriculados.length)} · inscrições da Seletiva lidas: ${fmt(inscritos.length)} alunos`);
   console.log(`   Achados na Seletiva pelo nome: ${fmt(exato + parecidos.length)} (exato ${fmt(exato)} · parecido ${fmt(parecidos.length)} → ${REVISAR})`);
-  console.log(`   Telefones desses alunos: ${fmt(keys.size)} · no CRM: ${fmt(achados.size)} · fora do CRM: ${fmt(keys.size - achados.size)}`);
+  const soPeloNome = [...pelaSeletiva].filter((k) => !telsPlanilha.has(k)).length;
+  console.log(`   Telefones: ${fmt(keys.size)} (da planilha ${fmt(telsPlanilha.size)} · só pelo nome na Seletiva ${fmt(soPeloNome)}) · no CRM: ${fmt(achados.size)} · fora do CRM: ${fmt(keys.size - achados.size)}`);
   console.log(`   ${dryRun ? "Virariam" : "Viraram"} matriculado: ${fmt(toMatriculado.length)} (antes: ${vieram}) · já eram: ${fmt(jaEra)}`);
   console.log(`   Telefones com outro filho inscrito que não está na lista: ${fmt(comIrmao.size)}`);
 }

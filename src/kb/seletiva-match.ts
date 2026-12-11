@@ -69,7 +69,8 @@ function norm(s: unknown): string {
   return String(s ?? "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
 }
 
-const PHONE_HEADER = /\b(tel|telefone|telefones|fone|celular|cel|whats|whatsapp|zap|contato)\b/;
+// "\d*" aceita "TELEFONE1/2/3" (planilha de matriculados do sistema do colégio).
+const PHONE_HEADER = /\b(tel|telefone|telefones|fone|celular|cel|whats|whatsapp|zap|contato)\d*\b/;
 const NOT_PHONE_HEADER = /(e-?mail|cpf|cnpj|cep|\brg\b|matric|inscri|codigo|\bid\b)/;
 const CPF_FORMAT = /^\d{3}\.\d{3}\.\d{3}-\d{2}$/;
 

@@ -24,9 +24,9 @@ describe("avaliarAlerta", () => {
     });
   });
 
-  it("insatisfação sustentada (média e mensagem < 2,5, frustrado) abre alerta", () => {
-    const r = avaliarAlerta({ ...base, leitura: 2, media: 2.3, emocao: "frustrado", motivo: "sem_resposta_util" });
-    expect(r).toEqual({ acao: "abrir", titulo: "Cliente frustrado", motivo: "a resposta do bot não resolveu a dúvida" });
+  // 19/12/2026: alerta é só pro URGENTE. Frustração morna (2,0) sustentada não abre mais.
+  it("frustração morna sustentada (2,0) NÃO abre — só o grave", () => {
+    expect(avaliarAlerta({ ...base, leitura: 2, media: 2.3, emocao: "frustrado", motivo: "sem_resposta_util" })).toEqual({ acao: "nada" });
   });
 
   // Caso real 15/10/2026: "oi quero saber sobre o resultado da seletiva" numa
@@ -49,10 +49,14 @@ describe("avaliarAlerta", () => {
     expect(avaliarAlerta({ ...base, leitura: 2, media: 2.8 })).toEqual({ acao: "nada" });
   });
 
-  it("mesma pergunta 3× abre mesmo com tom neutro, e o motivo diz a repetição", () => {
-    expect(avaliarAlerta({ ...base, repeticoes: 3 })).toEqual({
+  it("mesma pergunta 3× com tom neutro NÃO abre (resposta automática repetida caía aqui)", () => {
+    expect(avaliarAlerta({ ...base, repeticoes: 3 })).toEqual({ acao: "nada" });
+  });
+
+  it("mesma pergunta 3× já frustrado abre, e o motivo diz a repetição", () => {
+    expect(avaliarAlerta({ ...base, leitura: 2.2, emocao: "frustrado", repeticoes: 3 })).toEqual({
       acao: "abrir",
-      titulo: "Cliente sem resposta",
+      titulo: "Cliente frustrado",
       motivo: "repetiu a pergunta 3× sem resposta útil",
     });
   });
@@ -75,9 +79,38 @@ describe("avaliarAlerta", () => {
     expect(avaliarAlerta({ ...base, leitura: 0.5, media: 1, botPausado: true })).toEqual({ acao: "nada" });
   });
 
-  it("sem emoção de insatisfação, só a repetição abre", () => {
+  it("sem emoção de insatisfação nada abre, nem com repetição", () => {
     expect(avaliarAlerta({ ...base, leitura: 1, media: 1, emocao: null })).toEqual({ acao: "nada" });
-    expect(avaliarAlerta({ ...base, leitura: 2, media: 2, emocao: "confuso", repeticoes: 3 })).toMatchObject({ titulo: "Cliente sem resposta" });
+    expect(avaliarAlerta({ ...base, leitura: 2, media: 2, emocao: "confuso", repeticoes: 3 })).toEqual({ acao: "nada" });
+  });
+
+  // Casos reais de alerta falso (10-19/12/2026).
+  it("resposta automática de outro WhatsApp nunca abre", () => {
+    const grave = { ...base, leitura: 0.8, media: 1.2, emocao: "frustrado", repeticoes: 4 };
+    for (const texto of [
+      "Agradecemos sua mensagem. Não estamos disponíveis no momento, mas responderemos assim que possível. 😃",
+      "No momento não estamos no nosso horário de atendimento.",
+      "Olá! Obrigada por entrar em contato com o Ateliê Fé & Encanto. No momento, estamos fora do nosso horário de atendimento mas assim que possível retornaremos sua mensagem.",
+    ]) {
+      expect(avaliarAlerta({ ...grave, texto })).toEqual({ acao: "nada" });
+    }
+  });
+
+  it("frase curta neutra não abre, mesmo com o Jev lendo frustração", () => {
+    const grave = { ...base, leitura: 1, media: 1.5, emocao: "frustrado" };
+    for (const texto of ["Obrigada!", "Batista Campos", "Irei lá pessoalmente"]) {
+      expect(avaliarAlerta({ ...grave, texto })).toEqual({ acao: "nada" });
+    }
+  });
+
+  it("frase curta COM sinal de problema abre", () => {
+    expect(avaliarAlerta({ ...base, leitura: 1, media: 1.5, emocao: "frustrado", texto: "Desisto, obrigada" })).toMatchObject({ acao: "abrir" });
+    expect(avaliarAlerta({ ...base, leitura: 1, media: 1.5, emocao: "irritado", texto: "Ninguém responde??" })).toMatchObject({ acao: "abrir" });
+  });
+
+  it("reclamação longa e grave abre", () => {
+    const texto = "O colégio precisa de uma boa reforma, não condiz com a mensalidade. Parece escola publica";
+    expect(avaliarAlerta({ ...base, leitura: 0.9, media: 2, emocao: "irritado", motivo: "atendimento_ruim", texto })).toMatchObject({ acao: "abrir", titulo: "Cliente irritado" });
   });
 });
 

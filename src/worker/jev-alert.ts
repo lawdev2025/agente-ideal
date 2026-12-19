@@ -15,10 +15,10 @@ import { tokenSet } from "../learning/normalize";
 // Uma mensagem sozinha já abre alerta se a nota dela for até isto
 // ("que absurdo, já perguntei 3 vezes" lê ~0,9).
 export const ALERTA_LEITURA_GRAVE = 1.5;
-// Insatisfação sustentada: média do contato E mensagem atual abaixo disto.
-export const ALERTA_MEDIA_RUIM = 2.5;
-// Mesma pergunta repetida N vezes (contando a atual) abre alerta mesmo com o
-// tom neutro — o cliente educado que pergunta 3× também está sendo mal atendido.
+// Mesma pergunta repetida N vezes (contando a atual). Sozinha NÃO abre mais
+// alerta (19/12/2026: resposta automática de outro WhatsApp — "não estamos
+// disponíveis no momento" — chega igual várias vezes e virava "repetiu a
+// pergunta 3×"). Só conta junto com irritação/frustração na mensagem.
 export const ALERTA_REPETICOES = 3;
 // O alerta fecha sozinho quando o cliente volta a falar num tom neutro: nota
 // da mensagem de pelo menos isto e emoção que não é de insatisfação.
@@ -58,6 +58,41 @@ export interface AlertaInput {
   botPausado: boolean;
   /** Já existe alerta aberto pra este contato? */
   alertaAberto: boolean;
+  /** Texto da mensagem atual: resposta automática e frase curta neutra não alertam. */
+  texto?: string;
+}
+
+// Resposta automática de OUTRO WhatsApp (empresa fora do horário, ausência).
+// Não é o cliente falando: nem alerta, nem merece resposta do bot.
+const RESPOSTA_AUTOMATICA = new RegExp(
+  [
+    "n[ãa]o estamos dispon[íi]veis",
+    "fora do (nosso )?hor[áa]rio( de atendimento)?",
+    "no momento n[ãa]o (estamos|podemos|posso|consigo)",
+    "(responderemos|retornaremos|retornarei|responderei|entraremos em contato)( (a|à) (sua )?mensagem)? (assim que|o mais breve|em breve|logo)",
+    "(agradecemos|obrigad[oa]) (por entrar em contato|pelo (seu )?contato|(a|à|pela) sua mensagem)",
+    "(esta|essa) [ée] uma (mensagem|resposta) autom[áa]tica",
+    "mensagem autom[áa]tica",
+    "nosso hor[áa]rio de atendimento [ée]",
+  ].join("|"),
+  "i"
+);
+
+export function ehRespostaAutomatica(text: string): boolean {
+  return RESPOSTA_AUTOMATICA.test(text || "");
+}
+
+// Frase curta ("Obrigada!", "Batista Campos", "ok") só alerta se ela MESMA
+// tiver sinal de problema: o Jev lê a conversa inteira e pinta de frustrada uma
+// resposta neutra que veio depois de um trecho tenso.
+const PALAVRAS_CURTA = 4;
+const SINAL_DE_PROBLEMA =
+  /desist|absurd|p[ée]ssim|horr[íi]vel|ningu[ée]m (me )?(responde|atende)|n[ãa]o (me )?(respondem|atendem|atende)|demora|cansad|rid[íi]cul|vergonha|reclam|procon|descaso|falta de respeito|palha[çc]ada|\?{2,}|!{2,}/i;
+
+function fraseCurtaNeutra(text: string | undefined): boolean {
+  if (text == null) return false;
+  const palavras = text.trim().split(/\s+/).filter(Boolean).length;
+  return palavras < PALAVRAS_CURTA && !SINAL_DE_PROBLEMA.test(text);
 }
 
 export type AlertaAcao =
@@ -68,14 +103,16 @@ export type AlertaAcao =
 export function avaliarAlerta(i: AlertaInput): AlertaAcao {
   if (i.botPausado) return i.alertaAberto ? { acao: "encerrar" } : { acao: "nada" };
 
-  // Nota baixa sozinha não basta: o Jev lê a conversa inteira e uma mensagem
-  // neutra depois de um trecho tenso também sai com nota baixa. Precisa da
-  // emoção de insatisfação NA mensagem atual.
+  // Alerta é pra o que é URGENTE (pedido do dono, 19/12/2026): cliente de fato
+  // irritado/frustrado NESTA mensagem, e de forma grave — ou insistindo na
+  // mesma pergunta já irritado. Nota baixa sozinha, média ruim sustentada,
+  // repetição educada, resposta automática e frase curta neutra não abrem.
   const insatisfeito = i.emocao != null && EMOCOES_INSATISFEITO.has(i.emocao);
+  const ruido = ehRespostaAutomatica(i.texto ?? "") || fraseCurtaNeutra(i.texto);
   const problema =
-    (insatisfeito && i.leitura <= ALERTA_LEITURA_GRAVE) ||
-    (insatisfeito && i.media < ALERTA_MEDIA_RUIM && i.leitura < ALERTA_MEDIA_RUIM && i.motivo !== "nenhum") ||
-    i.repeticoes >= ALERTA_REPETICOES;
+    !ruido &&
+    insatisfeito &&
+    (i.leitura <= ALERTA_LEITURA_GRAVE || i.repeticoes >= ALERTA_REPETICOES);
 
   if (problema) {
     return {

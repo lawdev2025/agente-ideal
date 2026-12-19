@@ -72,7 +72,8 @@ import {
   nextSatisfaction,
 } from "./jev-router";
 import { recordJevShadow, recordSatisfaction, recordAlerta } from "../learning/jev-shadow";
-import { avaliarAlerta, contarRepeticoes } from "./jev-alert";
+import { avaliarAlerta, contarRepeticoes, ehRespostaAutomatica } from "./jev-alert";
+import { consultarDono } from "../handoff/owner-consult";
 import { loadActiveDirectResponses, DirectResponse } from "../kb/direct-responses";
 
 export interface ConversationMessage {
@@ -217,6 +218,15 @@ export class MessageOrchestrator {
         studentId,
         detectUnit(userMessage) ?? this.findRecentUnitFromUser(conversationHistory)
       );
+
+      // RESPOSTA AUTOMÁTICA de outro WhatsApp ("não estamos disponíveis no
+      // momento..."): não é o cliente falando. Responder só gera outra resposta
+      // automática de volta — pingue-pongue que gastava o limite e abria alerta.
+      if (ehRespostaAutomatica(userMessage)) {
+        trace.route = "auto_resposta";
+        logger.info({ studentId }, "Resposta automática de outro WhatsApp — bot não responde");
+        return;
+      }
 
       // LIMITE DE RESPOSTAS DO BOT: o bot envia no máximo MAX_BOT_RESPONSES
       // mensagens por sessão (contém o custo de token do Claude). Ao bater o
@@ -789,6 +799,7 @@ export class MessageOrchestrator {
         motivo: decision.motivo,
         repeticoes: contarRepeticoes(history, userMessage),
         alertaAberto: contact?.alert_at != null,
+        texto: userMessage,
       };
       let acao = avaliarAlerta({ ...base, botPausado: false });
       if (acao.acao === "abrir" || acao.acao === "atualizar") {
@@ -796,6 +807,15 @@ export class MessageOrchestrator {
         if (pausado) acao = avaliarAlerta({ ...base, botPausado: true });
       }
       await recordAlerta(waId, acao, contact?.name ?? null);
+      // Alerta grave novo = situação crítica: o dono fica sabendo na hora.
+      if (acao.acao === "abrir") {
+        await consultarDono(this.whatsappClient, {
+          cliente: waId,
+          motivo: `${acao.titulo}: ${acao.motivo}`,
+          // O webhook grava a mensagem antes do orquestrador: ela já está aqui.
+          history,
+        });
+      }
     } catch (err) {
       logger.warn({ err }, "alerta: avaliação falhou (ignorado)");
     }
@@ -1573,6 +1593,9 @@ export class MessageOrchestrator {
     } catch (telegramError) {
       logger.error({ error: telegramError }, "Failed to send escalation alert to Telegram (network/credentials error)");
     }
+    // Dúvida que foi pro time também vai pro WhatsApp do dono, que pode
+    // responder direto (src/handoff/owner-consult.ts). Nunca lança.
+    await consultarDono(this.whatsappClient, { cliente: studentId, motivo: reason, history });
     try {
       await this.stateRepository.appendMessage(
         conversationId,

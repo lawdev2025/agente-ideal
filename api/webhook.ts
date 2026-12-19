@@ -16,6 +16,7 @@ import { LearningRepository } from "../src/learning/repository";
 import { JevClient } from "../src/llm/jev";
 import { sendPushToAll } from "../src/push/web-push";
 import { downloadWaMediaToStorage } from "../src/whatsapp/media";
+import { ehDono, tratarMensagemDoDono } from "../src/handoff/owner-consult";
 
 // Vercel exige `export const config` no top-level pra disable bodyParser
 // (precisamos do raw body pra validar a assinatura HMAC do webhook Meta).
@@ -197,6 +198,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
             const msgType: string = msg.type;
             const isMedia = ['image', 'video', 'audio', 'document', 'sticker'].includes(msgType);
+
+            // DONO respondendo uma dúvida de cliente (src/handoff/owner-consult.ts).
+            // Desvia ANTES de tudo: o número do dono nunca é tratado como cliente.
+            if (await ehDono(senderId)) {
+              try {
+                if (msgType === 'text' && msg.text?.body) {
+                  await tratarMensagemDoDono(
+                    { wa: whatsappClient, repo: stateRepo, llm: llmProvider },
+                    { dono: senderId, texto: msg.text.body as string, citadaWamid: msg.context?.id }
+                  );
+                } else if (isMedia) {
+                  await whatsappClient.sendMessage(
+                    senderId,
+                    "Por enquanto só consigo encaminhar resposta em *texto*. Responda a mensagem da dúvida escrevendo. 🙏"
+                  );
+                }
+              } catch (donoErr) {
+                logger.error({ error: donoErr, messageId }, "Erro ao tratar mensagem do dono");
+              }
+              continue;
+            }
 
             if (msgType === 'text' && msg.text?.body) {
               const text = msg.text.body as string;

@@ -46,3 +46,14 @@ jobs:
             "${{ secrets.APP_BASE_URL }}/api/jobs/temperature" \
             -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
             --max-time 120
+
+      # Rede de segurança das campanhas em massa: se a corrente de envio do
+      # servidor parou (deploy no meio, falha de rede), isto religa. Sem
+      # campanha "enviando" a rodada volta na hora sem fazer nada.
+      - name: Religa campanha em massa parada
+        continue-on-error: true
+        run: |
+          curl --fail-with-body -sS -X POST \
+            "${{ secrets.APP_BASE_URL }}/api/admin/analytics/campanha-worker" \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            --max-time 70

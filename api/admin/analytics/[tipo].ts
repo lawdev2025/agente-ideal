@@ -302,7 +302,15 @@ async function handleTemplates(req: VercelRequest, res: VercelResponse) {
 // entram no enviadosNasUltimas24h, que só conta linha de campanha.
 // Só suba junto com o limite do painel — estourar derruba a qualidade do número.
 const LIMITE_24H = 9800;
-const LOTE_MAX = 20;
+// Envios simultâneos dentro de uma rodada do worker. A Meta aguenta bem mais
+// (80/s); 5 deixa ~1.300 mensagens em uns 10 minutos sem forçar o número.
+const PARALELO = 5;
+// Quanto uma rodada trabalha antes de passar o bastão (maxDuration é 60s).
+const ORCAMENTO_MS = 40_000;
+// Linha "enviando" mais velha que isso é de uma rodada que morreu no meio.
+const RESERVA_VENCIDA_MS = 3 * 60_000;
+// Sem nenhum envio há mais que isso numa campanha "enviando": corrente parada.
+const PARADA_MS = 90_000;
 
 // Rótulo do público → filtro. Espelha a lista da tela (templates-audience).
 const PUBLICOS: Record<string, (q: any) => any> = {
@@ -343,6 +351,41 @@ async function waIdsDoPublico(sb: any, publico: string): Promise<string[]> {
     ids.push(...lote.map((r) => r.wa_id).filter(Boolean));
     if (lote.length < PAGE) return ids;
   }
+}
+
+// Quem já RECEBEU (status enviado) alguma das campanhas dadas. É o que deixa
+// mandar um modelo novo só pra quem ficou de fora de um disparo interrompido.
+async function jaReceberam(sb: any, campanhaIds: number[]): Promise<Set<string>> {
+  const set = new Set<string>();
+  if (!campanhaIds.length) return set;
+  const PAGE = 1000;
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await sb
+      .from("campanha_envios")
+      .select("wa_id")
+      .in("campanha_id", campanhaIds)
+      .eq("status", "enviado")
+      .order("id")
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    const lote = (data || []) as { wa_id: string }[];
+    for (const r of lote) set.add(r.wa_id);
+    if (lote.length < PAGE) return set;
+  }
+}
+
+function lerIdsCampanhas(v: unknown): number[] {
+  if (!Array.isArray(v)) return [];
+  return v.map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 50);
+}
+
+async function montarPublico(
+  sb: any, publico: string, excluirCampanhas: number[]
+): Promise<{ ids: string[]; excluidos: number }> {
+  const unicos = [...new Set(await waIdsDoPublico(sb, publico))];
+  const ja = await jaReceberam(sb, excluirCampanhas);
+  const ids = unicos.filter((id) => !ja.has(id));
+  return { ids, excluidos: unicos.length - ids.length };
 }
 
 async function enviadosNasUltimas24h(sb: any): Promise<number> {
@@ -475,17 +518,37 @@ async function handleCampanha(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  // PRÉVIA: quantos vão receber de fato, já tirando quem recebeu as campanhas
+  // marcadas. É o número que a tela mostra e pede confirmação.
+  if (acao === "previa") {
+    const publico = String(corpoReq.publico || "");
+    if (!PUBLICOS[publico]) {
+      res.status(400).json({ error: "Público inválido." });
+      return;
+    }
+    const { ids, excluidos } = await montarPublico(sb, publico, lerIdsCampanhas(corpoReq.excluirCampanhas));
+    res.status(200).json({ total: ids.length, excluidos });
+    return;
+  }
+
   if (acao === "criar") {
     const { template, idioma, publico, corpo } = corpoReq;
     if (!template || !idioma || !PUBLICOS[String(publico)]) {
       res.status(400).json({ error: "Informe template, idioma e um público válido." });
       return;
     }
-    const ids = await waIdsDoPublico(sb, String(publico));
+    const excluir = lerIdsCampanhas(corpoReq.excluirCampanhas);
+    const { ids, excluidos } = await montarPublico(sb, String(publico), excluir);
     if (!ids.length) {
-      res.status(200).json({ error: "Esse público não tem ninguém (ou todos pediram descadastro)." });
+      res.status(200).json({
+        error: excluidos
+          ? "Todo esse público já recebeu as campanhas marcadas. Ninguém para enviar."
+          : "Esse público não tem ninguém (ou todos pediram descadastro).",
+      });
       return;
     }
+    // Nasce "montando": o worker só pega "enviando", então nenhuma rodada
+    // começa com a fila pela metade (e conclui achando que acabou).
     const { data: camp, error: errCamp } = await sb
       .from("campanhas")
       .insert({
@@ -493,13 +556,13 @@ async function handleCampanha(req: VercelRequest, res: VercelResponse) {
         criada_por: user.name || user.uid,
         template: String(template),
         idioma: String(idioma),
-        publico: String(publico),
+        publico: excluir.length ? `${publico} (sem quem recebeu #${excluir.join(", #")})` : String(publico),
         corpo: corpo ? String(corpo) : null,
         // Resolvida uma vez na criação: a campanha anda em lotes por horas e
         // não pode depender do bucket responder a cada mensagem.
         imagem_url: await resolverImagemDoTemplate(String(template)),
         total: ids.length,
-        status: "ativa",
+        status: "montando",
       })
       .select("id")
       .single();
@@ -512,96 +575,266 @@ async function handleCampanha(req: VercelRequest, res: VercelResponse) {
     for (let i = 0; i < ids.length; i += 500) {
       const linhas = ids.slice(i, i + 500).map((wa_id) => ({ campanha_id: campanhaId, wa_id }));
       const { error } = await sb.from("campanha_envios").insert(linhas);
-      if (error) logger.warn({ error }, "Falha ao gravar parte da fila da campanha");
+      if (error) {
+        // Fila incompleta não sai: melhor não mandar nada do que mandar pra
+        // metade e a tela dizer que mandou pra todos.
+        logger.error({ error, campanhaId }, "Falha ao gravar a fila da campanha");
+        await sb.from("campanhas").update({ status: "cancelada" }).eq("id", campanhaId);
+        res.status(200).json({ error: "Não consegui montar a fila no banco. Nada foi enviado; tente de novo." });
+        return;
+      }
     }
-    res.status(200).json({ campanhaId, total: ids.length });
+    await sb.from("campanhas").update({ status: "enviando" }).eq("id", campanhaId);
+    const religou = await passarBastao(req);
+    res.status(200).json({ campanhaId, total: ids.length, excluidos, religou });
     return;
   }
 
-  if (acao === "lote") {
+  // Controle de uma campanha já criada. "retomar" também serve pras antigas,
+  // que ficaram "ativa" quando o envio ainda dependia da aba aberta.
+  if (acao === "pausar" || acao === "retomar" || acao === "cancelar") {
     const campanhaId = Number(corpoReq.campanhaId);
     if (!campanhaId) {
       res.status(400).json({ error: "Informe campanhaId." });
       return;
     }
-    const { data: camp } = await sb
+    const de: Record<string, string[]> = {
+      pausar: ["enviando"],
+      retomar: ["pausada", "ativa"],
+      cancelar: ["enviando", "pausada", "ativa", "montando"],
+    };
+    const para: Record<string, string> = { pausar: "pausada", retomar: "enviando", cancelar: "cancelada" };
+    const { data, error } = await sb
       .from("campanhas")
-      .select("id, template, idioma, corpo, status, imagem_url")
+      .update({ status: para[acao] })
       .eq("id", campanhaId)
-      .single();
-    if (!camp) {
-      res.status(404).json({ error: "Campanha não encontrada." });
+      .in("status", de[acao])
+      .select("id");
+    if (error || !data?.length) {
+      res.status(200).json({ error: "Essa campanha não está num estado que permita isso." });
       return;
     }
-
-    const jaHoje = await enviadosNasUltimas24h(sb);
-    const folga = Math.max(0, LIMITE_24H - jaHoje);
-    if (folga === 0) {
-      res.status(200).json({ pausado: true, motivo: "Limite de 24h do número atingido. Continue amanhã.", enviados: 0 });
-      return;
-    }
-
-    const { data: alvos } = await sb
-      .from("campanha_envios")
-      .select("id, wa_id")
-      .eq("campanha_id", campanhaId)
-      .eq("status", "pendente")
-      .order("id")
-      .limit(Math.min(LOTE_MAX, folga));
-
-    const fila = (alvos || []) as { id: number; wa_id: string }[];
-    if (!fila.length) {
-      await sb.from("campanhas").update({ status: "concluida" }).eq("id", campanhaId);
-      res.status(200).json({ concluida: true, enviados: 0 });
-      return;
-    }
-
-    const wa = novoClienteWhatsApp();
-    const repo = new StateRepository();
-    let enviados = 0;
-    let falhas = 0;
-    for (const alvo of fila) {
-      try {
-        const r = await wa.sendTemplate(
-          alvo.wa_id, (camp as any).template, (camp as any).idioma, [], (camp as any).imagem_url
-        );
-        await sb
-          .from("campanha_envios")
-          .update({ status: "enviado", message_id: r.messageId, enviado_em: Date.now(), erro: null })
-          .eq("id", alvo.id);
-        // Grava no histórico pra a mensagem aparecer na conversa do CRM.
-        if ((camp as any).corpo) {
-          await repo.appendMessage(alvo.wa_id, "assistant", (camp as any).corpo).catch(() => {});
-        }
-        enviados++;
-      } catch (e: any) {
-        await sb
-          .from("campanha_envios")
-          .update({ status: "falhou", erro: String(e?.message || "erro").slice(0, 300) })
-          .eq("id", alvo.id);
-        falhas++;
-      }
-    }
-    res.status(200).json({ enviados, falhas });
+    if (acao === "retomar") await passarBastao(req);
+    res.status(200).json({ ok: true, status: para[acao] });
     return;
   }
 
   res.status(400).json({ error: "Ação desconhecida." });
 }
 
-async function handleCampanhaStatus(req: VercelRequest, res: VercelResponse) {
-  if (!requireAdmin(req, res)) return;
+// ── worker de campanha ───────────────────────────────────────────────────────
+// Quem envia é o SERVIDOR, não a tela: dá pra disparar, fechar tudo e
+// acompanhar pelo celular. Cada rodada trabalha ~40s (a função morre em 60s) e,
+// se sobrou fila, chama a próxima rodada por HTTP antes de terminar — uma
+// corrente de rodadas que anda sozinha até a fila acabar.
+//
+// Se a corrente quebrar (deploy no meio, erro de rede), qualquer pessoa que
+// abrir o andamento no painel religa (religarSeParado), e o GitHub Actions
+// também chama /campanha-worker quando roda.
+//
+// Duplicidade: cada linha é RESERVADA com UPDATE ... WHERE status='pendente'
+// antes do envio. Duas rodadas ao mesmo tempo nunca pegam a mesma pessoa.
+
+async function liberarReservasVencidas(sb: any, campanhaId: number) {
+  // Reservada há mais de 3 min = a rodada morreu no meio. Não dá pra saber se
+  // a Meta chegou a entregar, então NÃO reenvia: marca como falha explicada.
+  await sb
+    .from("campanha_envios")
+    .update({ status: "falhou", erro: "Envio interrompido no meio; não reenviado para não duplicar." })
+    .eq("campanha_id", campanhaId)
+    .eq("status", "enviando")
+    .lt("enviado_em", Date.now() - RESERVA_VENCIDA_MS);
+}
+
+async function reservar(sb: any, ids: number[]): Promise<{ id: number; wa_id: string }[]> {
+  const { data, error } = await sb
+    .from("campanha_envios")
+    .update({ status: "enviando", enviado_em: Date.now() })
+    .in("id", ids)
+    .eq("status", "pendente")
+    .select("id, wa_id");
+  if (error) throw error;
+  return (data || []) as { id: number; wa_id: string }[];
+}
+
+async function enviarUm(
+  sb: any, wa: WhatsAppClient, repo: StateRepository, camp: any, alvo: { id: number; wa_id: string }
+): Promise<boolean> {
+  try {
+    const r = await wa.sendTemplate(alvo.wa_id, camp.template, camp.idioma, [], camp.imagem_url);
+    await sb
+      .from("campanha_envios")
+      .update({ status: "enviado", message_id: r.messageId, enviado_em: Date.now(), erro: null })
+      .eq("id", alvo.id);
+    // Grava no histórico pra a mensagem aparecer na conversa do CRM.
+    if (camp.corpo) await repo.appendMessage(alvo.wa_id, "assistant", camp.corpo).catch(() => {});
+    return true;
+  } catch (e: any) {
+    await sb
+      .from("campanha_envios")
+      .update({ status: "falhou", erro: String(e?.message || "erro").slice(0, 300) })
+      .eq("id", alvo.id);
+    return false;
+  }
+}
+
+// Uma rodada: envia até o prazo. `continuar` diz se vale chamar a próxima.
+async function rodadaDeEnvio(sb: any, prazo: number) {
+  let enviados = 0;
+  let falhas = 0;
+  const wa = novoClienteWhatsApp();
+  const repo = new StateRepository();
+  while (Date.now() < prazo) {
+    const { data: camps } = await sb
+      .from("campanhas")
+      .select("id, template, idioma, corpo, imagem_url")
+      .eq("status", "enviando")
+      .order("id")
+      .limit(1);
+    const camp = (camps || [])[0];
+    if (!camp) return { enviados, falhas, continuar: false };
+
+    await liberarReservasVencidas(sb, camp.id);
+    const folga = LIMITE_24H - (await enviadosNasUltimas24h(sb));
+    if (folga <= 0) return { enviados, falhas, continuar: false, motivo: "limite-24h" };
+
+    const { data: alvos, error } = await sb
+      .from("campanha_envios")
+      .select("id")
+      .eq("campanha_id", camp.id)
+      .eq("status", "pendente")
+      .order("id")
+      .limit(Math.min(PARALELO * 4, folga));
+    if (error) throw error;
+
+    if (!alvos?.length) {
+      // Fila vazia. Só conclui se nenhuma outra rodada ainda está enviando
+      // alguém dela; se estiver, aquela rodada (ou a próxima religada) conclui.
+      const { count } = await sb
+        .from("campanha_envios")
+        .select("*", { count: "exact", head: true })
+        .eq("campanha_id", camp.id)
+        .eq("status", "enviando");
+      if (count) return { enviados, falhas, continuar: false };
+      await sb.from("campanhas").update({ status: "concluida" }).eq("id", camp.id).eq("status", "enviando");
+      continue; // pode haver outra campanha na fila
+    }
+
+    const reservados = await reservar(sb, alvos.map((a: any) => a.id));
+    for (let i = 0; i < reservados.length; i += PARALELO) {
+      const r = await Promise.all(
+        reservados.slice(i, i + PARALELO).map((alvo) => enviarUm(sb, wa, repo, camp, alvo))
+      );
+      for (const ok of r) ok ? enviados++ : falhas++;
+    }
+  }
+  return { enviados, falhas, continuar: true };
+}
+
+// Chama a próxima rodada e solta depois de 2,5s: a Vercel não cancela uma
+// função quando quem chamou desiste de esperar, então a rodada nova segue
+// sozinha. Usa o CRON_SECRET; sem ele, repassa o login de quem pediu.
+async function passarBastao(req: VercelRequest): Promise<boolean> {
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "");
+  if (!host) return false;
+  const proto = String(req.headers["x-forwarded-proto"] || "https").split(",")[0];
+  const segredo = process.env.CRON_SECRET;
+  const auth = segredo ? `Bearer ${segredo}` : String(req.headers.authorization || "");
+  if (!auth) return false;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 2500);
+  try {
+    await fetch(`${proto}://${host}/api/admin/analytics/campanha-worker`, {
+      method: "POST",
+      headers: { Authorization: auth },
+      signal: ctl.signal,
+    });
+  } catch {
+    // Abort esperado: a rodada nova já recebeu o pedido e segue sozinha.
+  } finally {
+    clearTimeout(timer);
+  }
+  return true;
+}
+
+function autorizadoNoWorker(req: VercelRequest, res: VercelResponse): boolean {
+  const segredo = process.env.CRON_SECRET;
+  if (segredo && req.headers.authorization === `Bearer ${segredo}`) return true;
+  return requireAdmin(req, res) !== null;
+}
+
+async function handleCampanhaWorker(req: VercelRequest, res: VercelResponse) {
+  if (!autorizadoNoWorker(req, res)) return;
   const sb = getSupabase();
-  const campanhaId = Number(req.query.campanhaId || 0);
+  const r = await rodadaDeEnvio(sb, Date.now() + ORCAMENTO_MS);
+  if (r.continuar) await passarBastao(req);
+  logger.info({ ...r }, "Rodada de campanha");
+  res.status(200).json(r);
+}
+
+// Corrente parada (nenhum envio há PARADA_MS numa campanha "enviando")?
+// Religa. Roda quando alguém olha o andamento — é o que faz abrir o painel no
+// celular bastar para destravar um envio.
+async function religarSeParado(req: VercelRequest, sb: any, camps: any[]) {
+  const agora = Date.now();
+  for (const c of camps) {
+    if (c.status !== "enviando") continue;
+    const { data } = await sb
+      .from("campanha_envios")
+      .select("enviado_em")
+      .eq("campanha_id", c.id)
+      .not("enviado_em", "is", null)
+      .order("enviado_em", { ascending: false })
+      .limit(1);
+    const ultimo = Math.max(Number((data || [])[0]?.enviado_em || 0), Number(c.criada_em || 0));
+    if (agora - ultimo > PARADA_MS) {
+      await passarBastao(req);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function contarEnvios(sb: any, campanhaId: number) {
   const conta = async (status?: string) => {
     let q = sb.from("campanha_envios").select("*", { count: "exact", head: true }).eq("campanha_id", campanhaId);
     if (status) q = q.eq("status", status);
     return (await q).count || 0;
   };
-  const [total, enviados, falhas, pendentes] = await Promise.all([
-    conta(), conta("enviado"), conta("falhou"), conta("pendente"),
+  const [total, enviados, falhas, pendentes, enviando] = await Promise.all([
+    conta(), conta("enviado"), conta("falhou"), conta("pendente"), conta("enviando"),
   ]);
-  res.status(200).json({ total, enviados, falhas, pendentes, jaHoje: await enviadosNasUltimas24h(sb) });
+  return { total, enviados, falhas, pendentes: pendentes + enviando };
+}
+
+async function handleCampanhaStatus(req: VercelRequest, res: VercelResponse) {
+  if (!requireAdmin(req, res)) return;
+  const sb = getSupabase();
+
+  // ?lista=1 → as campanhas recentes com o andamento de cada uma (a tela de
+  // acompanhamento, inclusive no celular).
+  if (req.query.lista) {
+    const { data } = await sb
+      .from("campanhas")
+      .select("id, criada_em, criada_por, template, publico, total, status")
+      .order("id", { ascending: false })
+      .limit(8);
+    const camps = (data || []) as any[];
+    const religou = await religarSeParado(req, sb, camps);
+    const comContagem = await Promise.all(
+      camps.map(async (c) => ({ ...c, ...(await contarEnvios(sb, c.id)), total: c.total }))
+    );
+    res.status(200).json({
+      campanhas: comContagem,
+      jaHoje: await enviadosNasUltimas24h(sb),
+      limite24h: LIMITE_24H,
+      religou,
+    });
+    return;
+  }
+
+  const campanhaId = Number(req.query.campanhaId || 0);
+  res.status(200).json({ ...(await contarEnvios(sb, campanhaId)), jaHoje: await enviadosNasUltimas24h(sb) });
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -609,7 +842,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // POST só existe para campanha (criar/disparar/testar); o resto é leitura.
   const tipoReq = String(req.query.tipo || "");
   const metodoOk =
-    req.method === "GET" || (req.method === "POST" && (tipoReq === "campanha" || tipoReq === "templates"));
+    req.method === "GET" ||
+    (req.method === "POST" &&
+      (tipoReq === "campanha" || tipoReq === "templates" || tipoReq === "campanha-worker"));
   if (!metodoOk) {
     res.status(405).json({ error: "Method not allowed" });
     return;
@@ -620,6 +855,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (req.method === "POST") return await handleCampanha(req, res);
       return await handleCampanhaStatus(req, res);
     }
+    if (tipo === "campanha-worker") return await handleCampanhaWorker(req, res);
     if (tipo === "topics") return await handleTopics(req, res);
     if (tipo === "templates") {
       if (req.method === "POST") return await handleCriarTemplate(req, res);

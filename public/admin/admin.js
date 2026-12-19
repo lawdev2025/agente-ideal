@@ -619,24 +619,30 @@ async function loadTemplateAudience() {
 }
 
 // ── Disparo de campanha ───────────────────────────────────────────────────────
-// O envio anda em LOTES tocados por esta tela: o plano Hobby da Vercel não tem
-// cron de minuto e a função morre em 60s. O estado fica no banco, então fechar a
-// aba só pausa — reabrir e disparar de novo continua de onde parou.
+// Quem envia é o SERVIDOR (worker em /api/admin/analytics/campanha-worker):
+// esta tela só cria a campanha e acompanha. Dá pra disparar, fechar o
+// computador e acompanhar pelo celular no quadro "Andamento das campanhas".
 
 function montarFormCampanha() {
     const selPublico = document.getElementById('camp-publico');
     const selTemplate = document.getElementById('camp-template');
     if (!selPublico || !selTemplate) return;
+    // Roda de novo quando a Meta e as contagens chegam: guarda o que a pessoa
+    // já escolheu pra não voltar pro primeiro item no meio do caminho.
+    const publicoAntes = selPublico.value;
+    const templateAntes = selTemplate.value;
 
     selPublico.innerHTML = TEMPLATE_AUDIENCIAS.map(([chave, rotulo]) => {
         const c = campanhaContagens[chave] || { total: 0 };
         return `<option value="${chave}">${escapeHtml(rotulo)} (${c.total})</option>`;
     }).join('');
+    if (publicoAntes) selPublico.value = publicoAntes;
 
     const aprovados = templatesCarregados.filter(t => t.status === 'APPROVED');
     selTemplate.innerHTML = aprovados.length
         ? aprovados.map(t => `<option value="${escapeHtml(t.nome)}">${escapeHtml(t.nome)} · ${escapeHtml(t.idioma)}</option>`).join('')
         : '<option value="">Nenhum modelo aprovado ainda</option>';
+    if (templateAntes && aprovados.some(t => t.nome === templateAntes)) selTemplate.value = templateAntes;
 
     selTemplate.onchange = atualizarPreviaCampanha;
     selPublico.onchange = atualizarPreviaCampanha;
@@ -645,6 +651,114 @@ function montarFormCampanha() {
     if (btnTeste) btnTeste.onclick = enviarTesteCampanha;
     if (btnDisparar) btnDisparar.onclick = dispararCampanha;
     atualizarPreviaCampanha();
+    loadCampanhas();
+    iniciarAcompanhamentoCampanhas();
+}
+
+// ── Andamento das campanhas ───────────────────────────────────────────────────
+let campanhasRecentes = [];
+
+const CAMP_STATUS = {
+    enviando: ['Enviando', 'on'],
+    montando: ['Montando a fila', 'on'],
+    pausada: ['Pausada', 'pausa'],
+    ativa: ['Parada (disparo antigo)', 'pausa'],
+    concluida: ['Concluída', 'ok'],
+    cancelada: ['Cancelada', 'off'],
+};
+
+function campPost(corpo) {
+    return fetch(BACKEND_URL + '/api/admin/analytics/campanha', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, authHeader()),
+        body: JSON.stringify(corpo),
+    }).then(x => x.json());
+}
+
+function fmtDataHora(ms) {
+    const d = new Date(Number(ms));
+    return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) + ' '
+        + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
+async function loadCampanhas() {
+    const lista = document.getElementById('camp-lista');
+    if (!lista) return;
+    let r;
+    try {
+        r = await fetch(BACKEND_URL + '/api/admin/analytics/campanha?lista=1', { headers: authHeader() }).then(x => x.json());
+    } catch (e) {
+        lista.innerHTML = '<p class="tpl-vazio">Sem conexão. Tentando de novo…</p>';
+        return;
+    }
+    if (!r || !Array.isArray(r.campanhas)) {
+        lista.innerHTML = '<p class="tpl-vazio">Não consegui ler as campanhas.</p>';
+        return;
+    }
+    campanhasRecentes = r.campanhas;
+    const cota = document.getElementById('camp-cota');
+    if (cota) cota.textContent = `Enviadas nas últimas 24h: ${r.jaHoje} de ${r.limite24h} permitidas.`;
+
+    lista.innerHTML = r.campanhas.length ? r.campanhas.map(c => {
+        const [rotulo, classe] = CAMP_STATUS[c.status] || [c.status, 'off'];
+        const feito = (c.enviados || 0) + (c.falhas || 0);
+        const pct = c.total ? Math.min(100, Math.round((feito / c.total) * 100)) : 0;
+        const botoes = [];
+        if (c.status === 'enviando') botoes.push(`<button type="button" class="btn-secundario" data-camp-acao="pausar" data-camp-id="${c.id}">Pausar</button>`);
+        if ((c.status === 'pausada' || c.status === 'ativa') && c.pendentes > 0) botoes.push(`<button type="button" class="btn-secundario" data-camp-acao="retomar" data-camp-id="${c.id}">Retomar</button>`);
+        if (['enviando', 'pausada', 'ativa', 'montando'].includes(c.status) && c.pendentes > 0) botoes.push(`<button type="button" class="btn-perigo" data-camp-acao="cancelar" data-camp-id="${c.id}">Cancelar o resto</button>`);
+        return `
+          <div class="camp-item">
+            <div class="camp-item-topo">
+              <b>#${c.id} · ${escapeHtml(c.template)}</b>
+              <span class="camp-badge camp-badge-${classe}">${escapeHtml(rotulo)}</span>
+            </div>
+            <div class="camp-item-sub">${fmtDataHora(c.criada_em)} · ${escapeHtml(c.publico || '')}</div>
+            <div class="camp-barra"><span style="width:${pct}%"></span></div>
+            <div class="camp-item-sub"><b>${c.enviados}</b> enviadas · ${c.falhas} falhas · ${c.pendentes} na fila · de ${c.total}</div>
+            ${botoes.length ? `<div class="camp-item-acoes">${botoes.join('')}</div>` : ''}
+          </div>`;
+    }).join('') : '<p class="tpl-vazio">Nenhuma campanha ainda.</p>';
+
+    lista.querySelectorAll('[data-camp-acao]').forEach(b => { b.onclick = () => acaoCampanha(b.dataset.campAcao, Number(b.dataset.campId)); });
+    renderExcluirLista();
+}
+
+async function acaoCampanha(acao, campanhaId) {
+    const c = campanhasRecentes.find(x => x.id === campanhaId) || {};
+    if (acao === 'retomar' && !confirm(`Retomar a campanha #${campanhaId} (${c.template})?\n\nVai enviar ESTE modelo para os ${c.pendentes} que ainda estão na fila dela.`)) return;
+    if (acao === 'cancelar' && !confirm(`Cancelar a campanha #${campanhaId}? Os ${c.pendentes} que ainda estão na fila não vão receber.`)) return;
+    const r = await campPost({ acao, campanhaId }).catch(() => ({ error: 'Falha de rede.' }));
+    if (r.error) alert(r.error);
+    loadCampanhas();
+}
+
+// Atualiza o andamento a cada 10s enquanto a aba está visível na tela.
+let campanhasTimer = null;
+function iniciarAcompanhamentoCampanhas() {
+    if (campanhasTimer) return;
+    campanhasTimer = setInterval(() => {
+        const lista = document.getElementById('camp-lista');
+        if (document.visibilityState === 'visible' && lista && lista.offsetParent !== null) loadCampanhas();
+    }, 10000);
+}
+
+// ── Excluir quem já recebeu ───────────────────────────────────────────────────
+function excluirSelecionadas() {
+    return Array.from(document.querySelectorAll('#camp-excluir-lista input:checked')).map(i => Number(i.value));
+}
+
+function renderExcluirLista() {
+    const alvo = document.getElementById('camp-excluir-lista');
+    if (!alvo) return;
+    const marcadas = new Set(excluirSelecionadas());
+    const comEnvio = campanhasRecentes.filter(c => c.enviados > 0);
+    alvo.innerHTML = comEnvio.length ? comEnvio.map(c => `
+        <label class="camp-excluir-item">
+          <input type="checkbox" value="${c.id}" ${marcadas.has(c.id) ? 'checked' : ''} />
+          #${c.id} · ${escapeHtml(c.template)} · ${fmtDataHora(c.criada_em)} · ${c.enviados} receberam
+        </label>`).join('') : '<p class="tpl-vazio">Nenhuma campanha com envio ainda.</p>';
+    alvo.querySelectorAll('input').forEach(i => { i.onchange = atualizarPreviaCampanha; });
 }
 
 // 2MB: é o teto confortável do corpo do request da Vercel depois do base64
@@ -732,24 +846,46 @@ function templateSelecionado() {
     return templatesCarregados.find(t => t.nome === nome) || null;
 }
 
-function atualizarPreviaCampanha() {
+// Ordem de grandeza da tarifa no Brasil por categoria (o valor exato sai na
+// fatura da Meta). Utilidade é ~8x mais barata que marketing, então mostrar
+// preço de marketing para um modelo de utilidade assusta à toa.
+const TARIFA = { MARKETING: 0.06, UTILITY: 0.008, AUTHENTICATION: 0.03 };
+
+// Número EXATO de quem vai receber, calculado pelo servidor (já sem quem
+// recebeu as campanhas marcadas). O disparo só sai com a prévia em dia.
+let previaCampanha = null; // { chave, total, excluidos }
+let previaSeq = 0;
+
+function chavePrevia() {
+    const publico = (document.getElementById('camp-publico') || {}).value || '';
+    return publico + '|' + excluirSelecionadas().sort((a, b) => a - b).join(',');
+}
+
+async function atualizarPreviaCampanha() {
     const previa = document.getElementById('camp-previa');
     if (!previa) return;
     const t = templateSelecionado();
-    const chave = (document.getElementById('camp-publico') || {}).value || '';
-    const c = campanhaContagens[chave] || { total: 0 };
     if (!t) { previa.textContent = 'Crie e aprove um modelo na Meta para poder disparar.'; return; }
-    // Ordem de grandeza da tarifa no Brasil por categoria (o valor exato sai na
-    // fatura da Meta). Utilidade é ~8x mais barata que marketing, então mostrar
-    // preço de marketing para um modelo de utilidade assusta à toa.
-    const TARIFA = { MARKETING: 0.06, UTILITY: 0.008, AUTHENTICATION: 0.03 };
+    const publico = (document.getElementById('camp-publico') || {}).value || '';
+    if (!publico) return;
+    const chave = chavePrevia();
+    if (!previaCampanha || previaCampanha.chave !== chave) {
+        previa.textContent = 'Calculando quantos vão receber…';
+        const seq = ++previaSeq;
+        const r = await campPost({ acao: 'previa', publico, excluirCampanhas: excluirSelecionadas() })
+            .catch(() => ({ error: 'Falha de rede.' }));
+        if (seq !== previaSeq) return; // a pessoa mudou a escolha no meio
+        if (r.error) { previa.textContent = 'Não consegui calcular: ' + r.error; previaCampanha = null; return; }
+        previaCampanha = { chave, total: r.total, excluidos: r.excluidos };
+    }
     const tarifa = TARIFA[t.categoria] || 0.06;
-    const custo = (c.total * tarifa).toFixed(2);
-    const gratis = t.categoria === 'UTILITY'
-        ? ' Quem falou com o bot nas últimas 24h não é cobrado.'
+    const custo = (previaCampanha.total * tarifa).toFixed(2);
+    const gratis = t.categoria === 'UTILITY' ? ' Quem falou com o bot nas últimas 24h não é cobrado.' : '';
+    const fora = previaCampanha.excluidos
+        ? ` (${previaCampanha.excluidos} do público ficam de fora porque já receberam)`
         : '';
-    previa.innerHTML = `Vai enviar <b>${c.total}</b> mensagens usando <b>${escapeHtml(t.nome)}</b> `
-        + `(${escapeHtml(t.categoria || '—')}). Custo estimado: <b>US$ ${custo}</b>.${gratis}`;
+    previa.innerHTML = `Vai enviar <b>${previaCampanha.total}</b> mensagens usando <b>${escapeHtml(t.nome)}</b> `
+        + `(${escapeHtml(t.categoria || '—')})${fora}. Custo estimado: <b>US$ ${custo}</b>.${gratis}`;
 }
 
 async function enviarTesteCampanha() {
@@ -774,46 +910,44 @@ async function dispararCampanha() {
     const selPublico = document.getElementById('camp-publico');
     const chave = selPublico.value;
     const rotulo = selPublico.options[selPublico.selectedIndex].textContent;
-    const c = campanhaContagens[chave] || { total: 0 };
-    if (!t) return alert('Escolha um modelo aprovado.');
-    if (!c.total) return alert('Esse público está vazio.');
-    const custo = (c.total * 0.06).toFixed(2);
-    if (!confirm(`Enviar "${t.nome}" para ${c.total} contatos (${rotulo})?\n\nCusto estimado: US$ ${custo}. Isso é cobrado pela Meta.`)) return;
-
+    const botao = document.getElementById('camp-btn-disparar');
     const caixa = document.getElementById('camp-progresso');
     const status = document.getElementById('camp-status');
-    const fill = document.getElementById('camp-barra-fill');
-    const botao = document.getElementById('camp-btn-disparar');
-    caixa.hidden = false;
+    if (!t) return alert('Escolha um modelo aprovado.');
+    if (botao.disabled) return; // clique duplo criaria duas campanhas
+
     botao.disabled = true;
-    status.textContent = 'Montando a fila…';
-
-    const post = (corpo) => fetch(BACKEND_URL + '/api/admin/analytics/campanha', {
-        method: 'POST',
-        headers: Object.assign({ 'Content-Type': 'application/json' }, authHeader()),
-        body: JSON.stringify(corpo),
-    }).then(x => x.json());
-
     try {
-        const criada = await post({ acao: 'criar', template: t.nome, idioma: t.idioma, publico: chave, corpo: t.corpo });
-        if (criada.error) { status.textContent = criada.error; botao.disabled = false; return; }
-        const total = criada.total;
-        let enviados = 0, falhas = 0;
-        while (true) {
-            const lote = await post({ acao: 'lote', campanhaId: criada.campanhaId });
-            if (lote.error) { status.textContent = lote.error; break; }
-            if (lote.pausado) { status.textContent = lote.motivo; break; }
-            enviados += lote.enviados || 0;
-            falhas += lote.falhas || 0;
-            const feito = enviados + falhas;
-            fill.style.width = Math.round((feito / total) * 100) + '%';
-            status.textContent = `${enviados} enviadas, ${falhas} falhas, de ${total}.`;
-            if (lote.concluida || feito >= total) { status.textContent = `Campanha concluída: ${enviados} enviadas, ${falhas} falhas.`; break; }
-        }
+        // Recalcula na hora: o público muda ao longo do dia.
+        previaCampanha = null;
+        await atualizarPreviaCampanha();
+        if (!previaCampanha) return alert('Não consegui calcular o público. Tente de novo.');
+        if (!previaCampanha.total) return alert('Ninguém para enviar: o público está vazio ou todos já receberam.');
+
+        const excluir = excluirSelecionadas();
+        const custo = (previaCampanha.total * (TARIFA[t.categoria] || 0.06)).toFixed(2);
+        const fora = excluir.length
+            ? `\nFicam de fora ${previaCampanha.excluidos} que já receberam a(s) campanha(s) #${excluir.join(', #')}.`
+            : '';
+        const emAndamento = campanhasRecentes.filter(c => c.status === 'enviando');
+        const aviso = emAndamento.length
+            ? `\n\nAtenção: a campanha #${emAndamento[0].id} ainda está enviando. Esta entra na fila e começa quando aquela terminar.`
+            : '';
+        if (!confirm(`Enviar "${t.nome}" para ${previaCampanha.total} contatos (${rotulo})?${fora}\n\nCusto estimado: US$ ${custo}. Isso é cobrado pela Meta.\n\nO envio roda no servidor: pode fechar esta tela depois.${aviso}`)) return;
+
+        caixa.hidden = false;
+        status.textContent = 'Montando a fila…';
+        const criada = await campPost({
+            acao: 'criar', template: t.nome, idioma: t.idioma, publico: chave, corpo: t.corpo, excluirCampanhas: excluir,
+        });
+        if (criada.error) { status.textContent = criada.error; return; }
+        status.textContent = `Campanha #${criada.campanhaId} criada para ${criada.total} contatos. O servidor já está enviando: pode fechar esta tela e acompanhar em "Andamento das campanhas", inclusive pelo celular.`;
+        loadCampanhas();
     } catch (e) {
-        status.textContent = 'Erro no disparo. Reabra a aba e dispare de novo: a fila continua de onde parou.';
+        status.textContent = 'Erro de rede ao criar a campanha. Confira em "Andamento das campanhas" antes de tentar de novo, para não duplicar.';
+    } finally {
+        botao.disabled = false;
     }
-    botao.disabled = false;
 }
 
 // ── Usuários: CRUD ────────────────────────────────────────────────────────────

@@ -224,7 +224,7 @@ export class MessageOrchestrator {
       // a partir daí fica em silêncio. "reiniciar" recomeça a sessão (o ack de
       // retomada vira o novo marco de contagem). Avaliado ANTES de tudo (menos
       // reiniciar) pra que ATÉ resposta fixa (preço, FAQ, visita) conte no limite.
-      const botMsgsThisSession = countSessionBotMessages(history);
+      const botMsgsThisSession = countSessionBotMessages(history, await getCampaignBodies());
       if (botMsgsThisSession >= MAX_BOT_RESPONSES) {
         trace.route = "limite";
         if (await this.stateRepository.isBotPaused(studentId)) {
@@ -2329,8 +2329,15 @@ export function legacyRouteLabel(intent: RoutedIntent, userMessage: string): str
 // Conta quantas mensagens o bot já enviou NA SESSÃO ATUAL. A sessão recomeça na
 // saudação oficial ("...atendimento oficial...") ou no ack de "reiniciar"
 // ("...atendimento automático..."), então "reiniciar" zera o limite naturalmente.
-function countSessionBotMessages(
-  history: Array<{ role: string; content: string }>
+//
+// RAIZ DE BUG (não reintroduzir): o disparo em massa grava o texto do modelo no
+// histórico como "assistant" (pra aparecer no CRM). Contadas aqui, 7 campanhas
+// já estouravam o limite antes de qualquer conversa, e a PRIMEIRA resposta do
+// cliente ("Já garanti semana passada!") ia direto pra coordenação — 33 de 33
+// pausas por limite em 18-19/12/2026 foram isso. Campanha não é resposta do bot.
+export function countSessionBotMessages(
+  history: Array<{ role: string; content: string }>,
+  campaignBodies: ReadonlySet<string> = new Set()
 ): number {
   let start = 0;
   for (let i = history.length - 1; i >= 0; i--) {
@@ -2342,10 +2349,35 @@ function countSessionBotMessages(
   }
   let count = 0;
   for (let i = start; i < history.length; i++) {
-    if (history[i].role === "assistant") count++;
+    const m = history[i];
+    if (m.role === "assistant" && !campaignBodies.has(m.content)) count++;
   }
   return count;
 }
+
+// Textos das campanhas (campanhas.corpo), pra countSessionBotMessages separar
+// disparo em massa de resposta do bot. Bate pelo texto, e não por uma marca na
+// mensagem, porque o histórico antigo não tem marca nenhuma. Cache de 5 min;
+// sem banco ou com erro, volta o último conjunto (ou vazio = regra antiga).
+let campaignBodiesCache: { bodies: Set<string>; at: number } | null = null;
+async function getCampaignBodies(): Promise<ReadonlySet<string>> {
+  if (campaignBodiesCache && Date.now() - campaignBodiesCache.at < CAMPAIGN_BODIES_CACHE_MS) {
+    return campaignBodiesCache.bodies;
+  }
+  try {
+    const { isSupabaseEnabled, getSupabase } = await import("../db/supabase-client");
+    if (!isSupabaseEnabled()) return new Set();
+    const { data, error } = await getSupabase().from("campanhas").select("corpo").not("corpo", "is", null);
+    if (error) throw error;
+    const bodies = new Set<string>(((data || []) as { corpo: string }[]).map((r) => r.corpo).filter(Boolean));
+    campaignBodiesCache = { bodies, at: Date.now() };
+    return bodies;
+  } catch (error) {
+    logger.warn({ error }, "Não consegui ler os textos das campanhas — limite conta tudo");
+    return campaignBodiesCache?.bodies ?? new Set();
+  }
+}
+const CAMPAIGN_BODIES_CACHE_MS = 5 * 60 * 1000;
 
 // Detecta dúvida de PAGAMENTO (taxa/mensalidade/boleto) ou de prova de SEGUNDA
 // CHAMADA — tudo resolvido na secretaria da unidade. Diferente de

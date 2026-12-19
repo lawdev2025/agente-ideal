@@ -286,5 +286,33 @@ export async function tratarMensagemDoDono(
   }
   await repo.appendMessage(c.cliente, "assistant", mensagem, undefined, "Coordenação (via WhatsApp)").catch(() => 0);
   await gravar(P_CONSULTA + wamid, JSON.stringify({ ...c, respondida: Date.now() }));
-  await avisar(`✅ Enviado para +${c.cliente}:\n\n${mensagem}`);
+
+  // Respondido pelo dono → o bot VOLTA ao automático (pedido do dono,
+  // 19/12/2026): o cliente quase sempre pergunta mais alguma coisa ("Quanto
+  // está o Militar?") e ficava sem resposta com o bot pausado. O marcador
+  // zera a contagem de respostas da sessão (countSessionBotMessages), senão a
+  // próxima pergunta batia no limite e voltava pro time na hora. E libera um
+  // novo aviso pro dono se o bot precisar passar a conversa de novo.
+  let retomou = true;
+  try {
+    await repo.resumeBot(c.cliente);
+    await repo.appendMessage(c.cliente, "tool", MARCADOR_RETOMADA);
+    await apagar(P_CLIENTE + c.cliente);
+  } catch (err) {
+    retomou = false;
+    logger.warn({ err, cliente: c.cliente }, "consulta: não consegui voltar o bot ao automático");
+  }
+  await avisar(
+    `✅ Enviado para +${c.cliente}:\n\n${mensagem}\n\n` +
+      (retomou
+        ? "🤖 O bot voltou ao automático para esse cliente. Se ele precisar de gente de novo, te aviso aqui."
+        : "⚠️ Não consegui voltar o bot ao automático: o cliente segue com o time.")
+  );
 }
+
+/**
+ * Registro (role "tool") que reinicia a sessão do bot depois que o dono
+ * respondeu. Contém "atendimento automático" de propósito: é o mesmo marco que
+ * o countSessionBotMessages usa pro ack do "reiniciar".
+ */
+export const MARCADOR_RETOMADA = "Atendimento automático retomado após resposta da coordenação pelo WhatsApp";

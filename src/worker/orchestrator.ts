@@ -73,7 +73,7 @@ import {
 } from "./jev-router";
 import { recordJevShadow, recordSatisfaction, recordAlerta } from "../learning/jev-shadow";
 import { avaliarAlerta, contarRepeticoes, ehRespostaAutomatica } from "./jev-alert";
-import { consultarDono } from "../handoff/owner-consult";
+import { consultarDono, MARCADOR_RETOMADA } from "../handoff/owner-consult";
 import { loadActiveDirectResponses, DirectResponse } from "../kb/direct-responses";
 
 export interface ConversationMessage {
@@ -2366,6 +2366,12 @@ export function countSessionBotMessages(
   for (let i = history.length - 1; i >= 0; i--) {
     const m = history[i];
     if (m.role === "assistant" && /atendimento\s+(oficial|autom[áa]tico)/i.test(m.content)) {
+      start = i;
+      break;
+    }
+    // Dono respondeu pelo WhatsApp e o bot voltou ao automático
+    // (owner-consult.ts): sessão nova a partir daqui.
+    if (m.role === "tool" && m.content === MARCADOR_RETOMADA) {
       start = i;
       break;
     }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { mesmoNumero, extrairPergunta, montarContexto, textoDoAviso, soDigitos } from "../src/handoff/owner-consult";
+import { mesmoNumero, extrairPergunta, montarContexto, textoDoAviso, textoDaLista, lerRoteamento, soDigitos } from "../src/handoff/owner-consult";
 import { ehRespostaAutomatica } from "../src/worker/jev-alert";
 
 describe("mesmoNumero", () => {
@@ -47,15 +47,48 @@ describe("aviso ao dono", () => {
     expect(contexto).toBe("👤 Qual o prazo do histórico?");
     const t = textoDoAviso({
       cliente: "5591988887777",
+      nome: "Rodrigo",
       pergunta: "Qual o prazo do histórico?",
       contexto,
       motivo: "Cliente pediu para falar com um atendente humano",
       criada: 0,
     });
-    expect(t).toContain("+5591988887777");
+    expect(t).toContain("*Rodrigo* · +55 91 98888-7777");
     expect(t).toContain("Qual o prazo do histórico?");
-    expect(t).toMatch(/Responda ESTA mensagem/);
-    expect(t).toMatch(/ignorar/);
+    expect(t).toContain("Rodrigo: sua resposta");
+    expect(t).toContain("ignorar Rodrigo");
+  });
+
+  it("lista numerada com nome, número e dúvida; sem nome vira 'Sem nome'", () => {
+    const base = { contexto: "", motivo: "Pediu atendente", criada: Date.now() - 5 * 60_000 };
+    const t = textoDaLista(
+      [
+        { ...base, cliente: "5591988887777", nome: "Rodrigo", pergunta: "Transferência do IFPA" },
+        { ...base, cliente: "5591911112222", pergunta: "Histórico escolar" },
+      ],
+      Date.now() + 60 * 60_000
+    );
+    expect(t).toContain("📋 *Pendências* (2)");
+    expect(t).toContain("*1.* *Rodrigo* · +55 91 98888-7777");
+    expect(t).toContain("*2.* *Sem nome* · +55 91 91111-2222");
+    expect(t).toContain("💬 Histórico escolar");
+  });
+});
+
+describe("lerRoteamento", () => {
+  it("aceita o JSON do Haiku mesmo com texto em volta", () => {
+    const r = lerRoteamento('ok {"itens":[{"n":1,"acao":"responder","texto":"pode vir às 9h"}],"ambiguo":false}', 2);
+    expect(r).toEqual({ itens: [{ n: 1, acao: "responder", texto: "pode vir às 9h" }], ambiguo: false });
+  });
+  it("descarta número fora da lista, resposta vazia e repetição do mesmo cliente", () => {
+    const r = lerRoteamento(
+      '{"itens":[{"n":3,"acao":"responder","texto":"x"},{"n":1,"acao":"responder","texto":""},{"n":2,"acao":"ignorar"},{"n":2,"acao":"responder","texto":"y"}],"ambiguo":false}',
+      2
+    );
+    expect(r.itens).toEqual([{ n: 2, acao: "ignorar", texto: "" }]);
+  });
+  it("JSON quebrado = ambíguo, nada é enviado", () => {
+    expect(lerRoteamento("não sei", 2)).toEqual({ itens: [], ambiguo: true });
   });
 });
 

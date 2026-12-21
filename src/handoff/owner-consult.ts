@@ -8,53 +8,63 @@ import { logger } from "../logger";
  * CONSULTA AO DONO PELO WHATSAPP.
  *
  * Quando o bot passa uma conversa pro time (handoff) ou abre um alerta grave,
- * manda ANTES a dúvida do cliente pro WhatsApp pessoal do dono ("o pai tal tem
- * essa dúvida"). O dono responde ARRASTANDO (respondendo) aquela mensagem; o
- * bot transforma a resposta numa mensagem cordial e manda pro cliente, com o
- * contexto da dúvida, e confirma pro dono o que foi enviado.
+ * a dúvida do cliente vira uma PENDÊNCIA do dono. Fluxo (pedido do dono,
+ * 21/12/2026):
  *
+ *   1. O dono manda qualquer coisa pro número do colégio ("oi"). Isso abre o
+ *      ATENDIMENTO por 1h e ele recebe a lista de pendências das últimas 24h.
+ *   2. Ele responde pelo NOME (ou número/posição na lista), várias de uma vez
+ *      se quiser: "Rodrigo: pode vir amanhã às 9h". O Haiku separa a quem cada
+ *      trecho se dirige, redige a mensagem pro cliente só com o que o dono
+ *      disse, envia, volta o bot ao automático e confirma pro dono.
+ *   3. Com o atendimento aberto, dúvida nova chega na hora. Fechado (passou
+ *      1h da última mensagem do dono), ela espera a próxima mensagem dele.
+ *
+ * Citar (arrastar) a mensagem de uma dúvida também responde direto a ela.
  * Só as mensagens que chegam DO número do dono entram aqui (o webhook desvia
  * antes do orquestrador) — o dono nunca é tratado como cliente.
  *
  * Estado em bot_state (chave/valor), sem migração:
- *   consultor_wa_id              → número do dono (só dígitos, com 55)
- *   consulta:<wamid do aviso>    → JSON da consulta
- *   consultor_visto_em           → quando o dono escreveu pro bot pela última vez
- *   consulta-cliente:<wa_id>     → quando esse cliente gerou o último aviso
- *   consulta-pendente:<wa_id>    → aviso que não saiu (janela de 24h fechada)
+ *   consultor_wa_id          → número do dono (só dígitos, com 55)
+ *   consultor_visto_em       → última mensagem do dono (janela de 24h da Meta)
+ *   consultor_sessao_ate     → até quando o atendimento do dono está aberto
+ *   consulta:<id>            → JSON da consulta (pendência)
+ *   consulta-msg:<wamid>     → id da consulta daquele aviso (resposta citando)
+ *   consulta-cliente:<wa_id> → quando esse cliente gerou a última consulta
+ *   perfil:<wa_id>           → nome do perfil de WhatsApp do cliente
  *
- * JANELA DE 24H: o WhatsApp só deixa o número do colégio mandar texto livre
- * pra quem falou com ele nas últimas 24h. Se o dono não escreveu nada pro bot
- * nesse período, o aviso fica pendente e sai na próxima mensagem dele.
- *
- * RAIZ DE BUG (21/12/2026, não reintroduzir): fora da janela a Meta ACEITA o
- * envio (devolve id) e só falha depois, num status assíncrono. Esperar o erro
- * do sendMessage perdia o aviso calado — 4 dúvidas sumiram numa manhã. Por isso
- * a janela é decidida ANTES, pela última mensagem do dono (consultor_visto_em).
- *
- * Resposta SEM citar a dúvida nunca vai pra cliente (21/12/2026: "Mande as
- * últimas solicitações de atendimento" virou mensagem pro Rodrigo). Sem citar,
- * a mensagem do dono é comando: "pendentes" reenvia as dúvidas em aberto.
+ * RAIZES DE BUG (21/12/2026, não reintroduzir):
+ *   - Fora da janela de 24h a Meta ACEITA o envio (devolve id) e só falha
+ *     depois, num status assíncrono: esperar erro do sendMessage perdia o
+ *     aviso calado. Por isso nada é mandado sem o atendimento aberto.
+ *   - Mensagem do dono só vai pra cliente quando dá pra saber A QUEM: "Mande
+ *     as últimas solicitações de atendimento" tinha virado mensagem pro
+ *     Rodrigo. Saudação/pedido de lista nunca vira resposta.
  */
 
 const KEY_DONO = "consultor_wa_id";
-const P_CONSULTA = "consulta:";
 const KEY_VISTO = "consultor_visto_em";
+const KEY_SESSAO = "consultor_sessao_ate";
+const P_CONSULTA = "consulta:";
+const P_MSG = "consulta-msg:";
 const P_CLIENTE = "consulta-cliente:";
-const P_PENDENTE = "consulta-pendente:";
+const P_PERFIL = "perfil:";
 
-// O mesmo cliente não gera dois avisos seguidos: a conversa dele já está com o
-// dono (e o handoff + o alerta do mesmo turno não viram duas mensagens).
+// O mesmo cliente não gera duas pendências seguidas (o handoff e o alerta do
+// mesmo turno não viram dois avisos).
 const INTERVALO_MESMO_CLIENTE_MS = 30 * 60_000;
-// Margem de 1h antes da janela de 24h da Meta fechar.
-const JANELA_DONO_MS = 23 * 60 * 60_000;
-// Dúvida em aberto há mais que isso não volta no "pendentes": o cliente já
-// passou da própria janela de 24h e não dá mais pra responder por texto.
+// Atendimento do dono: aberto por 1h a partir da última mensagem dele.
+export const SESSAO_DONO_MS = 60 * 60_000;
+// Pendência mais velha que isso some da lista: o cliente já passou da própria
+// janela de 24h e não dá mais pra responder por texto livre.
 const ABERTA_MAX_MS = 24 * 60 * 60_000;
+// Uma mensagem de WhatsApp aguenta ~4.000 caracteres: a lista mostra até 10.
+const LISTA_MAX = 10;
 const DONO_CACHE_MS = 60_000;
 
 export interface Consulta {
   cliente: string;
+  nome?: string | null;
   pergunta: string;
   contexto: string;
   motivo: string;
@@ -63,6 +73,7 @@ export interface Consulta {
 }
 
 type Msg = { role: string; content: string };
+type Aberta = { key: string; c: Consulta };
 
 export function soDigitos(s: string | null | undefined): string {
   return String(s || "").replace(/\D/g, "");
@@ -114,9 +125,39 @@ export async function ehDono(waId: string): Promise<boolean> {
   return !!dono && mesmoNumero(dono, waId);
 }
 
+// Nome do perfil de WhatsApp do cliente, pra o dono responder pelo nome. O
+// webhook chama a cada mensagem; o cache evita gravar o mesmo nome toda hora.
+const perfisGravados = new Map<string, string>();
+export async function registrarNomePerfil(waId: string, nome: string | undefined): Promise<void> {
+  const n = (nome || "").trim();
+  if (!n || perfisGravados.get(waId) === n || !isSupabaseEnabled() || emTesteSemPermissao()) return;
+  try {
+    await gravar(P_PERFIL + waId, n);
+    perfisGravados.set(waId, n);
+  } catch (err) {
+    logger.warn({ err, waId }, "consulta: não gravei o nome do perfil");
+  }
+}
+
 function corta(s: string, n: number): string {
   const t = (s || "").replace(/\s+/g, " ").trim();
   return t.length > n ? t.slice(0, n - 1) + "…" : t;
+}
+
+function hora(ms: number): string {
+  return new Date(ms).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone: "America/Belem" });
+}
+
+function haQuanto(ms: number): string {
+  const min = Math.max(1, Math.round((Date.now() - ms) / 60_000));
+  return min < 60 ? `há ${min} min` : `há ${Math.round(min / 60)}h`;
+}
+
+/** "+55 91 98888-7777" a partir de 5591988887777. */
+export function numeroBonito(waId: string): string {
+  const d = soDigitos(waId);
+  const m = d.match(/^55(\d{2})(\d{4,5})(\d{4})$/);
+  return m ? `+55 ${m[1]} ${m[2]}-${m[3]}` : `+${d}`;
 }
 
 /** As mensagens do cliente desde a última fala do bot = a dúvida atual. */
@@ -142,30 +183,85 @@ export function montarContexto(history: Msg[]): string {
     .join("\n");
 }
 
-export function textoDoAviso(c: Consulta): string {
+function rotulo(c: Consulta): string {
+  return `${c.nome ? `*${c.nome}*` : "*Sem nome*"} · ${numeroBonito(c.cliente)}`;
+}
+
+/** Aviso de UMA dúvida nova, mandado na hora com o atendimento aberto. */
+export function textoDoAviso(c: Consulta, sessaoAte?: number): string {
+  const fecha =
+    sessaoAte && sessaoAte - Date.now() < 15 * 60_000
+      ? `\n\n⏳ Seu atendimento fecha às ${hora(sessaoAte)}. Depois disso guardo as próximas até você mandar mensagem.`
+      : "";
   return (
-    `❓ *Dúvida de cliente* · +${c.cliente}\n` +
+    `❓ *Dúvida nova* · ${rotulo(c)}\n` +
     `_${corta(c.motivo, 140)}_\n\n` +
     `*Mensagem:*\n${corta(c.pergunta, 700)}\n\n` +
     `*Conversa até aqui:*\n${c.contexto}\n\n` +
-    `↩️ *Responda ESTA mensagem* (arraste pro lado) com a resposta: eu ajusto o texto e mando pro cliente. ` +
-    `Escreva *ignorar* para deixar com o time.`
+    `Para responder: *${c.nome || "nome ou número"}: sua resposta*. Para deixar com o time: *ignorar ${c.nome || "nome"}*.` +
+    fecha
   );
 }
 
-async function enviarAviso(wa: WhatsAppClient, dono: string, c: Consulta): Promise<void> {
-  const r = await wa.sendMessage(dono, textoDoAviso(c));
-  await gravar(P_CONSULTA + r.messageId, JSON.stringify(c));
+/** Lista de pendências, mandada quando o dono escreve. */
+export function textoDaLista(abertas: Consulta[], sessaoAte: number): string {
+  const itens = abertas.slice(0, LISTA_MAX).map(
+    (c, i) =>
+      `*${i + 1}.* ${rotulo(c)} · ${haQuanto(c.criada)}\n` +
+      `_${corta(c.motivo, 90)}_\n` +
+      `💬 ${corta(c.pergunta, 280)}`
+  );
+  const resto = abertas.length > LISTA_MAX ? `\n\n…e mais ${abertas.length - LISTA_MAX}. Responda estas que eu mostro as outras.` : "";
+  return (
+    `📋 *Pendências* (${abertas.length}) · atendimento aberto até ${hora(sessaoAte)}\n\n` +
+    itens.join("\n\n") +
+    resto +
+    `\n\nPara responder, escreva o nome e a resposta, ex.: *Rodrigo: pode vir amanhã às 9h*. ` +
+    `Pode responder várias na mesma mensagem. *ignorar Rodrigo* deixa com o time.`
+  );
 }
 
-async function janelaDoDonoAberta(): Promise<boolean> {
-  const visto = Number((await ler(KEY_VISTO)) || 0);
-  return Date.now() - visto < JANELA_DONO_MS;
+// ── estado do atendimento do dono ───────────────────────────────────────────
+
+async function sessaoAte(): Promise<number> {
+  return Number((await ler(KEY_SESSAO)) || 0);
+}
+
+/** Pendências das últimas 24h, uma por cliente (a mais recente), mais antigas primeiro. */
+async function listarAbertas(): Promise<Aberta[]> {
+  const { data } = await getSupabase().from("bot_state").select("key, value").like("key", P_CONSULTA + "%");
+  const porCliente = new Map<string, Aberta>();
+  for (const row of (data || []) as { key: string; value: string }[]) {
+    let c: Consulta;
+    try {
+      c = JSON.parse(row.value) as Consulta;
+    } catch {
+      continue; // chave antiga que não é consulta
+    }
+    if (!c?.cliente || c.respondida || Date.now() - c.criada > ABERTA_MAX_MS) continue;
+    const atual = porCliente.get(c.cliente);
+    if (!atual || atual.c.criada < c.criada) porCliente.set(c.cliente, { key: row.key, c });
+  }
+  return [...porCliente.values()].sort((a, b) => a.c.criada - b.c.criada);
+}
+
+async function marcarRespondida(cliente: string): Promise<void> {
+  const { data } = await getSupabase().from("bot_state").select("key, value").like("key", P_CONSULTA + "%");
+  for (const row of (data || []) as { key: string; value: string }[]) {
+    try {
+      const c = JSON.parse(row.value) as Consulta;
+      if (c?.cliente === cliente && !c.respondida) {
+        await gravar(row.key, JSON.stringify({ ...c, respondida: Date.now() }));
+      }
+    } catch {
+      /* chave antiga */
+    }
+  }
 }
 
 /**
- * Manda a dúvida do cliente pro dono. Best-effort: nunca lança (handoff e
- * alerta seguem iguais se isto falhar).
+ * A dúvida do cliente vira pendência do dono; com o atendimento dele aberto,
+ * chega na hora. Best-effort: nunca lança (handoff e alerta seguem iguais).
  */
 export async function consultarDono(
   wa: WhatsAppClient,
@@ -176,75 +272,37 @@ export async function consultarDono(
     const dono = await getDonoWaId();
     if (!dono || mesmoNumero(dono, p.cliente)) return;
 
-    const ultimoAviso = Number((await ler(P_CLIENTE + p.cliente)) || 0);
-    if (Date.now() - ultimoAviso < INTERVALO_MESMO_CLIENTE_MS) return;
+    const ultimo = Number((await ler(P_CLIENTE + p.cliente)) || 0);
+    if (Date.now() - ultimo < INTERVALO_MESMO_CLIENTE_MS) return;
 
     const pergunta = extrairPergunta(p.history);
     if (!pergunta.trim()) return;
     const c: Consulta = {
       cliente: p.cliente,
+      nome: await ler(P_PERFIL + p.cliente),
       pergunta,
       contexto: montarContexto(p.history),
       motivo: p.motivo,
       criada: Date.now(),
     };
-    await gravar(P_CLIENTE + p.cliente, String(Date.now()));
-    if (!(await janelaDoDonoAberta())) {
-      await gravar(P_PENDENTE + p.cliente, JSON.stringify(c));
-      logger.info({ cliente: p.cliente }, "consulta: janela do dono fechada — aviso pendente");
+    const id = `${c.criada}-${p.cliente}`;
+    await gravar(P_CONSULTA + id, JSON.stringify(c));
+    await gravar(P_CLIENTE + p.cliente, String(c.criada));
+
+    const ate = await sessaoAte();
+    if (Date.now() >= ate) {
+      logger.info({ cliente: p.cliente }, "consulta: atendimento do dono fechado — fica pendente");
       return;
     }
-    try {
-      await enviarAviso(wa, dono, c);
-      logger.info({ cliente: p.cliente }, "consulta: dúvida enviada ao dono");
-    } catch (err) {
-      // Quase sempre a janela de 24h do dono fechada: guarda e manda depois.
-      await gravar(P_PENDENTE + p.cliente, JSON.stringify(c));
-      logger.warn({ err, cliente: p.cliente }, "consulta: aviso ao dono ficou pendente");
-    }
+    const r = await wa.sendMessage(dono, textoDoAviso(c, ate));
+    await gravar(P_MSG + r.messageId, id);
+    logger.info({ cliente: p.cliente }, "consulta: dúvida enviada ao dono na hora");
   } catch (err) {
     logger.warn({ err }, "consulta: falhou (ignorado)");
   }
 }
 
-async function entregarPendentes(wa: WhatsAppClient, dono: string): Promise<number> {
-  const { data } = await getSupabase().from("bot_state").select("key, value").like("key", P_PENDENTE + "%");
-  let n = 0;
-  for (const row of (data || []) as { key: string; value: string }[]) {
-    try {
-      await enviarAviso(wa, dono, JSON.parse(row.value) as Consulta);
-      await apagar(row.key);
-      n++;
-    } catch (err) {
-      logger.warn({ err, key: row.key }, "consulta: pendente não saiu");
-    }
-  }
-  return n;
-}
-
-const LISTAR = /\b(pendentes?|solicita[çc][õo]es|em aberto|abertas|d[úu]vidas|lista|listar|[úu]ltimas)\b/i;
-const SAUDACAO_OU_TESTE = /^\s*(oi+|ol[áa]|bom dia|boa tarde|boa noite|ok|okay|teste|tudo bem\??|e a[íi]\??)[\s.!?]*$/i;
-const IGNORAR = /^\s*(ignorar|ignora|ignore|deixa|deixa com o time|pular|pula)\b/i;
-
-/** Reenvia as dúvidas ainda sem resposta (das últimas 24h) pra o dono poder citar. */
-async function reenviarAbertas(wa: WhatsAppClient, dono: string): Promise<number> {
-  const { data } = await getSupabase().from("bot_state").select("key, value").like("key", P_CONSULTA + "wamid%");
-  const abertas = ((data || []) as { key: string; value: string }[])
-    .map((r) => ({ key: r.key, c: JSON.parse(r.value) as Consulta }))
-    .filter(({ c }) => !c.respondida && Date.now() - c.criada < ABERTA_MAX_MS)
-    .sort((a, b) => a.c.criada - b.c.criada);
-  let n = 0;
-  for (const { key, c } of abertas) {
-    try {
-      await enviarAviso(wa, dono, c);
-      await apagar(key); // a nova mensagem substitui a antiga
-      n++;
-    } catch (err) {
-      logger.warn({ err, key }, "consulta: reenvio falhou");
-    }
-  }
-  return n;
-}
+// ── mensagem do dono ────────────────────────────────────────────────────────
 
 const SYSTEM_RESPOSTA = `Você escreve, em nome do Colégio Ideal, a mensagem de WhatsApp que vai para um responsável (pai, mãe) ou interessado.
 A coordenação leu a dúvida do cliente e te passou a resposta ou a instrução dela.
@@ -256,6 +314,64 @@ Regras:
 - Se for uma instrução ("diz que sim", "manda ele ir na unidade"), transforme em mensagem para o cliente.
 - Não diga que é robô, não mencione "a coordenação me disse", não assine. Pode usar *negrito* do WhatsApp com moderação e no máximo 1 emoji.
 - Devolva apenas o texto da mensagem, sem aspas e sem comentários.`;
+
+const SYSTEM_ROTEADOR = `Você recebe a mensagem que o dono do Colégio Ideal mandou e a lista de dúvidas de clientes em aberto.
+Decida a quem cada parte da mensagem se dirige.
+
+Responda APENAS com um JSON, sem texto em volta:
+{"itens":[{"n":<número do cliente na lista>,"acao":"responder"|"ignorar","texto":"<o trecho da mensagem do dono para esse cliente, fiel, sem reescrever>"}],"ambiguo":<true|false>}
+
+Regras:
+- Inclua um cliente SÓ se a mensagem o identifica com clareza: pelo nome, pelo número (ou os últimos dígitos), pela posição na lista ("o 2") ou por um assunto que só ele tem na lista.
+- "ignorar <nome>", "deixa o <nome> com o time" → acao "ignorar".
+- Saudação, "oi", "atualiza", pedido de lista/pendências/solicitações → itens vazio e ambiguo false.
+- Parece uma resposta, mas não dá pra saber a quem se dirige → itens vazio e ambiguo true.
+- Nunca use um número que não está na lista.`;
+
+type Roteamento = { itens: { n: number; acao: "responder" | "ignorar"; texto: string }[]; ambiguo: boolean };
+
+export function lerRoteamento(bruto: string, total: number): Roteamento {
+  const ini = bruto.indexOf("{");
+  const fim = bruto.lastIndexOf("}");
+  if (ini < 0 || fim <= ini) return { itens: [], ambiguo: true };
+  try {
+    const j = JSON.parse(bruto.slice(ini, fim + 1));
+    const itens = (Array.isArray(j.itens) ? j.itens : [])
+      .map((i: any) => ({
+        n: Number(i?.n),
+        acao: i?.acao === "ignorar" ? ("ignorar" as const) : ("responder" as const),
+        texto: String(i?.texto || "").trim(),
+      }))
+      .filter((i: { n: number; acao: string; texto: string }) =>
+        Number.isInteger(i.n) && i.n >= 1 && i.n <= total && (i.acao === "ignorar" || i.texto)
+      );
+    // Mesmo cliente duas vezes: fica o primeiro trecho.
+    const vistos = new Set<number>();
+    return {
+      itens: itens.filter((i: { n: number }) => (vistos.has(i.n) ? false : (vistos.add(i.n), true))),
+      ambiguo: !!j.ambiguo,
+    };
+  } catch {
+    return { itens: [], ambiguo: true };
+  }
+}
+
+async function rotear(llm: LLMProvider, texto: string, abertas: Consulta[]): Promise<Roteamento> {
+  const lista = abertas
+    .map((c, i) => `${i + 1}. nome=${c.nome || "sem nome"} | numero=${numeroBonito(c.cliente)} | duvida=${corta(c.pergunta, 300)}`)
+    .join("\n");
+  try {
+    const r = await llm.generateMessage(`DÚVIDAS EM ABERTO:\n${lista}\n\nMENSAGEM DO DONO:\n${texto}`, [], undefined, {
+      systemPromptOverride: SYSTEM_ROTEADOR,
+      flow: "consulta-dono-roteador",
+      effort: "low",
+    });
+    return lerRoteamento(r.message || "", abertas.length);
+  } catch (err) {
+    logger.warn({ err }, "consulta: roteador falhou");
+    return { itens: [], ambiguo: true };
+  }
+}
 
 async function redigirResposta(llm: LLMProvider, c: Consulta, respostaDono: string): Promise<string> {
   const pedido =
@@ -276,71 +392,29 @@ async function redigirResposta(llm: LLMProvider, c: Consulta, respostaDono: stri
   return respostaDono.trim();
 }
 
-/**
- * Mensagem que chegou DO dono. Citando uma dúvida: redige a resposta, manda pro
- * cliente e confirma pro dono. Sem citar: é comando ("pendentes"), nunca resposta.
- */
-export async function tratarMensagemDoDono(
+/** Manda a resposta do dono pro cliente, volta o bot e devolve a confirmação. */
+async function responderCliente(
   deps: { wa: WhatsAppClient; repo: StateRepository; llm: LLMProvider },
-  p: { dono: string; texto: string; citadaWamid?: string }
-): Promise<void> {
+  c: Consulta,
+  respostaDono: string
+): Promise<string> {
   const { wa, repo, llm } = deps;
-  const avisar = (t: string) => wa.sendMessage(p.dono, t).catch((err) => logger.warn({ err }, "consulta: resposta ao dono falhou"));
-
-  // A mensagem do dono reabre a janela de 24h: sai o que ficou pendente.
-  await gravar(KEY_VISTO, String(Date.now()));
-  const entregues = await entregarPendentes(wa, p.dono);
-
-  const wamid = p.citadaWamid || null;
-  if (!wamid) {
-    // Sem citar a dúvida = comando, NUNCA resposta pra cliente.
-    if (LISTAR.test(p.texto)) {
-      const reenviadas = await reenviarAbertas(wa, p.dono);
-      if (!reenviadas && !entregues) await avisar("✅ Nenhuma dúvida de cliente em aberto agora.");
-      return;
-    }
-    if (entregues) return;
-    await avisar(
-      SAUDACAO_OU_TESTE.test(p.texto)
-        ? "👋 Tudo certo. Quando chegar dúvida de cliente eu te mando aqui. Para responder, *arraste a mensagem da dúvida* e escreva. " +
-            "Escreva *pendentes* para eu reenviar as que estão em aberto."
-        : "Não encaminhei nada: para responder um cliente, *arraste a mensagem da dúvida dele* e escreva a resposta. " +
-            "Escreva *pendentes* para eu reenviar as dúvidas em aberto."
-    );
-    return;
-  }
-  const bruto = await ler(P_CONSULTA + wamid);
-  const c = bruto ? (JSON.parse(bruto) as Consulta) : null;
-  if (!c) {
-    await avisar("Essa mensagem não é uma dúvida de cliente. Para responder, *arraste a mensagem da dúvida* (a que começa com ❓).");
-    return;
-  }
-
-  if (IGNORAR.test(p.texto)) {
-    await gravar(P_CONSULTA + wamid, JSON.stringify({ ...c, respondida: Date.now() }));
-    await avisar(`👍 Ok, a dúvida de +${c.cliente} fica com o time.`);
-    return;
-  }
-
-  const mensagem = await redigirResposta(llm, c, p.texto);
+  const mensagem = await redigirResposta(llm, c, respostaDono);
   try {
     await wa.sendMessage(c.cliente, mensagem);
   } catch (err) {
     logger.warn({ err, cliente: c.cliente }, "consulta: envio ao cliente falhou");
-    await avisar(
-      `⚠️ Não consegui enviar para +${c.cliente}. Provavelmente faz mais de 24h que o cliente escreveu, e o WhatsApp não deixa mandar texto livre. Responda pelo CRM com um modelo.`
-    );
-    return;
+    return `⚠️ ${rotulo(c)}: não consegui enviar. Provavelmente faz mais de 24h que o cliente escreveu. Responda pelo CRM com um modelo.`;
   }
   await repo.appendMessage(c.cliente, "assistant", mensagem, undefined, "Coordenação (via WhatsApp)").catch(() => 0);
-  await gravar(P_CONSULTA + wamid, JSON.stringify({ ...c, respondida: Date.now() }));
+  await marcarRespondida(c.cliente);
 
   // Respondido pelo dono → o bot VOLTA ao automático (pedido do dono,
   // 19/12/2026): o cliente quase sempre pergunta mais alguma coisa ("Quanto
   // está o Militar?") e ficava sem resposta com o bot pausado. O marcador
   // zera a contagem de respostas da sessão (countSessionBotMessages), senão a
-  // próxima pergunta batia no limite e voltava pro time na hora. E libera um
-  // novo aviso pro dono se o bot precisar passar a conversa de novo.
+  // próxima pergunta batia no limite e voltava pro time na hora. E libera uma
+  // nova pendência se o bot precisar passar a conversa de novo.
   let retomou = true;
   try {
     await repo.resumeBot(c.cliente);
@@ -350,12 +424,85 @@ export async function tratarMensagemDoDono(
     retomou = false;
     logger.warn({ err, cliente: c.cliente }, "consulta: não consegui voltar o bot ao automático");
   }
-  await avisar(
-    `✅ Enviado para +${c.cliente}:\n\n${mensagem}\n\n` +
-      (retomou
-        ? "🤖 O bot voltou ao automático para esse cliente. Se ele precisar de gente de novo, te aviso aqui."
-        : "⚠️ Não consegui voltar o bot ao automático: o cliente segue com o time.")
+  return (
+    `✅ Enviado para ${rotulo(c)}:\n\n${mensagem}\n\n` +
+    (retomou ? "🤖 Bot de volta ao automático para esse cliente." : "⚠️ Não consegui voltar o bot ao automático: segue com o time.")
   );
+}
+
+// Saudação/pedido de lista: vai direto pra lista, sem gastar o roteador.
+const SO_SAUDACAO =
+  /^\s*(oi+|ol[áa]|bom dia|boa tarde|boa noite|ok|okay|teste|e a[íi]|tudo bem|pendentes?|lista|atualiza(r|[çc][ãa]o)?)[\s.!?,]*$/i;
+const IGNORAR_CITANDO =/^\s*(ignorar|ignora|ignore|deixa|deixa com o time|pular|pula)\b/i;
+
+/**
+ * Mensagem que chegou DO dono: abre o atendimento por 1h, entende a quem ela
+ * responde (citação ou nome) e responde; sem destinatário claro, manda a
+ * lista de pendências. Nunca manda pra cliente sem saber quem é.
+ */
+export async function tratarMensagemDoDono(
+  deps: { wa: WhatsAppClient; repo: StateRepository; llm: LLMProvider },
+  p: { dono: string; texto: string; citadaWamid?: string }
+): Promise<void> {
+  const { wa, llm } = deps;
+  const avisar = (t: string) => wa.sendMessage(p.dono, t).catch((err) => logger.warn({ err }, "consulta: resposta ao dono falhou"));
+
+  const agora = Date.now();
+  const ate = agora + SESSAO_DONO_MS;
+  await gravar(KEY_VISTO, String(agora));
+  await gravar(KEY_SESSAO, String(ate));
+
+  // Citou a mensagem de uma dúvida: responde direto a ela.
+  if (p.citadaWamid) {
+    const id = await ler(P_MSG + p.citadaWamid);
+    // Avisos antigos eram gravados pelo próprio wamid.
+    const bruto = (id && (await ler(P_CONSULTA + id))) || (await ler(P_CONSULTA + p.citadaWamid));
+    const c = bruto ? (JSON.parse(bruto) as Consulta) : null;
+    if (c) {
+      if (IGNORAR_CITANDO.test(p.texto)) {
+        await marcarRespondida(c.cliente);
+        await avisar(`👍 ${rotulo(c)} fica com o time.`);
+      } else {
+        await avisar(await responderCliente(deps, c, p.texto));
+      }
+      return;
+    }
+  }
+
+  const abertas = await Promise.all(
+    // Pendência criada antes do nome do perfil ser conhecido: busca agora.
+    (await listarAbertas()).map(async ({ c }) => (c.nome ? c : { ...c, nome: await ler(P_PERFIL + c.cliente) }))
+  );
+  if (!abertas.length) {
+    await avisar(`✅ Nenhuma pendência agora. Atendimento aberto até ${hora(ate)}: dúvida nova chega aqui na hora.`);
+    return;
+  }
+
+  const visiveis = abertas.slice(0, LISTA_MAX);
+  if (SO_SAUDACAO.test(p.texto)) {
+    await avisar(textoDaLista(abertas, ate));
+    return;
+  }
+  const rota = await rotear(llm, p.texto, visiveis);
+  if (!rota.itens.length) {
+    if (rota.ambiguo) {
+      await avisar("Não consegui saber para quem é essa resposta, então não mandei nada. Comece com o nome, ex.: *Rodrigo: …*");
+    }
+    await avisar(textoDaLista(abertas, ate));
+    return;
+  }
+
+  for (const item of rota.itens) {
+    const c = visiveis[item.n - 1];
+    if (item.acao === "ignorar") {
+      await marcarRespondida(c.cliente);
+      await avisar(`👍 ${rotulo(c)} fica com o time.`);
+    } else {
+      await avisar(await responderCliente(deps, c, item.texto));
+    }
+  }
+  const faltam = (await listarAbertas()).length;
+  if (faltam) await avisar(`Faltam ${faltam} pendência${faltam > 1 ? "s" : ""}. Mande qualquer mensagem para ver a lista.`);
 }
 
 /**

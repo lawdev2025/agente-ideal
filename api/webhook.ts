@@ -16,7 +16,7 @@ import { LearningRepository } from "../src/learning/repository";
 import { JevClient } from "../src/llm/jev";
 import { sendPushToAll } from "../src/push/web-push";
 import { downloadWaMediaToStorage } from "../src/whatsapp/media";
-import { ehDono, tratarMensagemDoDono } from "../src/handoff/owner-consult";
+import { ehDono, tratarMensagemDoDono, registrarNomePerfil } from "../src/handoff/owner-consult";
 
 // Vercel exige `export const config` no top-level pra disable bodyParser
 // (precisamos do raw body pra validar a assinatura HMAC do webhook Meta).
@@ -219,6 +219,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               }
               continue;
             }
+
+            // Nome do perfil do WhatsApp: o dono responde as pendências pelo nome.
+            await registrarNomePerfil(senderId, nameByWaId[senderId]);
 
             if (msgType === 'text' && msg.text?.body) {
               const text = msg.text.body as string;

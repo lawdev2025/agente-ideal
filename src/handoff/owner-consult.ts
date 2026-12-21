@@ -19,26 +19,38 @@ import { logger } from "../logger";
  * Estado em bot_state (chave/valor), sem migração:
  *   consultor_wa_id              → número do dono (só dígitos, com 55)
  *   consulta:<wamid do aviso>    → JSON da consulta
- *   consulta:ultima              → wamid do último aviso (resposta sem citar)
+ *   consultor_visto_em           → quando o dono escreveu pro bot pela última vez
  *   consulta-cliente:<wa_id>     → quando esse cliente gerou o último aviso
  *   consulta-pendente:<wa_id>    → aviso que não saiu (janela de 24h fechada)
  *
  * JANELA DE 24H: o WhatsApp só deixa o número do colégio mandar texto livre
  * pra quem falou com ele nas últimas 24h. Se o dono não escreveu nada pro bot
  * nesse período, o aviso fica pendente e sai na próxima mensagem dele.
+ *
+ * RAIZ DE BUG (21/12/2026, não reintroduzir): fora da janela a Meta ACEITA o
+ * envio (devolve id) e só falha depois, num status assíncrono. Esperar o erro
+ * do sendMessage perdia o aviso calado — 4 dúvidas sumiram numa manhã. Por isso
+ * a janela é decidida ANTES, pela última mensagem do dono (consultor_visto_em).
+ *
+ * Resposta SEM citar a dúvida nunca vai pra cliente (21/12/2026: "Mande as
+ * últimas solicitações de atendimento" virou mensagem pro Rodrigo). Sem citar,
+ * a mensagem do dono é comando: "pendentes" reenvia as dúvidas em aberto.
  */
 
 const KEY_DONO = "consultor_wa_id";
 const P_CONSULTA = "consulta:";
-const KEY_ULTIMA = "consulta:ultima";
+const KEY_VISTO = "consultor_visto_em";
 const P_CLIENTE = "consulta-cliente:";
 const P_PENDENTE = "consulta-pendente:";
 
 // O mesmo cliente não gera dois avisos seguidos: a conversa dele já está com o
 // dono (e o handoff + o alerta do mesmo turno não viram duas mensagens).
 const INTERVALO_MESMO_CLIENTE_MS = 30 * 60_000;
-// Resposta sem citar a mensagem vale pra última consulta, se for recente.
-const ULTIMA_VALIDA_MS = 12 * 60 * 60_000;
+// Margem de 1h antes da janela de 24h da Meta fechar.
+const JANELA_DONO_MS = 23 * 60 * 60_000;
+// Dúvida em aberto há mais que isso não volta no "pendentes": o cliente já
+// passou da própria janela de 24h e não dá mais pra responder por texto.
+const ABERTA_MAX_MS = 24 * 60 * 60_000;
 const DONO_CACHE_MS = 60_000;
 
 export interface Consulta {
@@ -144,7 +156,11 @@ export function textoDoAviso(c: Consulta): string {
 async function enviarAviso(wa: WhatsAppClient, dono: string, c: Consulta): Promise<void> {
   const r = await wa.sendMessage(dono, textoDoAviso(c));
   await gravar(P_CONSULTA + r.messageId, JSON.stringify(c));
-  await gravar(KEY_ULTIMA, r.messageId);
+}
+
+async function janelaDoDonoAberta(): Promise<boolean> {
+  const visto = Number((await ler(KEY_VISTO)) || 0);
+  return Date.now() - visto < JANELA_DONO_MS;
 }
 
 /**
@@ -156,7 +172,7 @@ export async function consultarDono(
   p: { cliente: string; motivo: string; history: Msg[] }
 ): Promise<void> {
   try {
-    if (!isSupabaseEnabled()) return;
+    if (!isSupabaseEnabled() || emTesteSemPermissao()) return;
     const dono = await getDonoWaId();
     if (!dono || mesmoNumero(dono, p.cliente)) return;
 
@@ -173,6 +189,11 @@ export async function consultarDono(
       criada: Date.now(),
     };
     await gravar(P_CLIENTE + p.cliente, String(Date.now()));
+    if (!(await janelaDoDonoAberta())) {
+      await gravar(P_PENDENTE + p.cliente, JSON.stringify(c));
+      logger.info({ cliente: p.cliente }, "consulta: janela do dono fechada — aviso pendente");
+      return;
+    }
     try {
       await enviarAviso(wa, dono, c);
       logger.info({ cliente: p.cliente }, "consulta: dúvida enviada ao dono");
@@ -201,8 +222,29 @@ async function entregarPendentes(wa: WhatsAppClient, dono: string): Promise<numb
   return n;
 }
 
+const LISTAR = /\b(pendentes?|solicita[çc][õo]es|em aberto|abertas|d[úu]vidas|lista|listar|[úu]ltimas)\b/i;
 const SAUDACAO_OU_TESTE = /^\s*(oi+|ol[áa]|bom dia|boa tarde|boa noite|ok|okay|teste|tudo bem\??|e a[íi]\??)[\s.!?]*$/i;
 const IGNORAR = /^\s*(ignorar|ignora|ignore|deixa|deixa com o time|pular|pula)\b/i;
+
+/** Reenvia as dúvidas ainda sem resposta (das últimas 24h) pra o dono poder citar. */
+async function reenviarAbertas(wa: WhatsAppClient, dono: string): Promise<number> {
+  const { data } = await getSupabase().from("bot_state").select("key, value").like("key", P_CONSULTA + "wamid%");
+  const abertas = ((data || []) as { key: string; value: string }[])
+    .map((r) => ({ key: r.key, c: JSON.parse(r.value) as Consulta }))
+    .filter(({ c }) => !c.respondida && Date.now() - c.criada < ABERTA_MAX_MS)
+    .sort((a, b) => a.c.criada - b.c.criada);
+  let n = 0;
+  for (const { key, c } of abertas) {
+    try {
+      await enviarAviso(wa, dono, c);
+      await apagar(key); // a nova mensagem substitui a antiga
+      n++;
+    } catch (err) {
+      logger.warn({ err, key }, "consulta: reenvio falhou");
+    }
+  }
+  return n;
+}
 
 const SYSTEM_RESPOSTA = `Você escreve, em nome do Colégio Ideal, a mensagem de WhatsApp que vai para um responsável (pai, mãe) ou interessado.
 A coordenação leu a dúvida do cliente e te passou a resposta ou a instrução dela.
@@ -235,8 +277,8 @@ async function redigirResposta(llm: LLMProvider, c: Consulta, respostaDono: stri
 }
 
 /**
- * Mensagem que chegou DO dono. Resolve a qual consulta ela responde (a citada,
- * ou a última em aberto), redige e manda pro cliente, e confirma pro dono.
+ * Mensagem que chegou DO dono. Citando uma dúvida: redige a resposta, manda pro
+ * cliente e confirma pro dono. Sem citar: é comando ("pendentes"), nunca resposta.
  */
 export async function tratarMensagemDoDono(
   deps: { wa: WhatsAppClient; repo: StateRepository; llm: LLMProvider },
@@ -246,25 +288,31 @@ export async function tratarMensagemDoDono(
   const avisar = (t: string) => wa.sendMessage(p.dono, t).catch((err) => logger.warn({ err }, "consulta: resposta ao dono falhou"));
 
   // A mensagem do dono reabre a janela de 24h: sai o que ficou pendente.
+  await gravar(KEY_VISTO, String(Date.now()));
   const entregues = await entregarPendentes(wa, p.dono);
 
-  let wamid = p.citadaWamid || null;
-  const citou = !!wamid;
+  const wamid = p.citadaWamid || null;
   if (!wamid) {
-    // Sem citar: só vale pra última consulta, em aberto e recente, e nunca
-    // para um "oi"/"ok" (que é o dono reabrindo a janela, não respondendo).
-    if (SAUDACAO_OU_TESTE.test(p.texto)) {
-      if (!entregues) await avisar("👋 Tudo certo. Quando chegar dúvida de cliente eu te mando aqui; é só *responder a mensagem* que eu encaminho.");
+    // Sem citar a dúvida = comando, NUNCA resposta pra cliente.
+    if (LISTAR.test(p.texto)) {
+      const reenviadas = await reenviarAbertas(wa, p.dono);
+      if (!reenviadas && !entregues) await avisar("✅ Nenhuma dúvida de cliente em aberto agora.");
       return;
     }
-    wamid = await ler(KEY_ULTIMA);
-  }
-  const bruto = wamid ? await ler(P_CONSULTA + wamid) : null;
-  const c = bruto ? (JSON.parse(bruto) as Consulta) : null;
-  if (!c || (!citou && (c.respondida || Date.now() - c.criada > ULTIMA_VALIDA_MS))) {
+    if (entregues) return;
     await avisar(
-      "Não achei a dúvida a que isso responde. Para eu encaminhar, *responda (arraste) a mensagem da dúvida* do cliente."
+      SAUDACAO_OU_TESTE.test(p.texto)
+        ? "👋 Tudo certo. Quando chegar dúvida de cliente eu te mando aqui. Para responder, *arraste a mensagem da dúvida* e escreva. " +
+            "Escreva *pendentes* para eu reenviar as que estão em aberto."
+        : "Não encaminhei nada: para responder um cliente, *arraste a mensagem da dúvida dele* e escreva a resposta. " +
+            "Escreva *pendentes* para eu reenviar as dúvidas em aberto."
     );
+    return;
+  }
+  const bruto = await ler(P_CONSULTA + wamid);
+  const c = bruto ? (JSON.parse(bruto) as Consulta) : null;
+  if (!c) {
+    await avisar("Essa mensagem não é uma dúvida de cliente. Para responder, *arraste a mensagem da dúvida* (a que começa com ❓).");
     return;
   }
 
@@ -316,3 +364,10 @@ export async function tratarMensagemDoDono(
  * o countSessionBotMessages usa pro ack do "reiniciar".
  */
 export const MARCADOR_RETOMADA = "Atendimento automático retomado após resposta da coordenação pelo WhatsApp";
+
+// Rodar os testes numa máquina com o .env de produção fazia os testes do
+// orquestrador gravarem consultas falsas ("u1") no bot_state de verdade. Em
+// teste só roda quem pede (owner-consult-flow.test.ts, com o banco simulado).
+function emTesteSemPermissao(): boolean {
+  return !!process.env.VITEST && !process.env.CONSULTA_DONO_EM_TESTE;
+}

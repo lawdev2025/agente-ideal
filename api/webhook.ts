@@ -16,7 +16,13 @@ import { LearningRepository } from "../src/learning/repository";
 import { JevClient } from "../src/llm/jev";
 import { sendPushToAll } from "../src/push/web-push";
 import { downloadWaMediaToStorage } from "../src/whatsapp/media";
-import { ehDono, tratarMensagemDoDono, registrarNomePerfil } from "../src/handoff/owner-consult";
+import {
+  ehDono,
+  tratarMensagemDoDono,
+  registrarNomePerfil,
+  registrarStatusDeEnvio,
+  lembrarJanelaDono,
+} from "../src/handoff/owner-consult";
 
 // Vercel exige `export const config` no top-level pra disable bodyParser
 // (precisamos do raw body pra validar a assinatura HMAC do webhook Meta).
@@ -177,6 +183,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         // Formato WhatsApp Cloud API (changes/value/messages)
         for (const change of entry.changes || []) {
           const nameByWaId = buildProfileNameMap(change.value);
+          // Status assíncrono de entrega: a Meta aceita o envio e só depois
+          // avisa que falhou. Registrado pra falha não sumir calada.
+          for (const st of change.value?.statuses || []) {
+            await registrarStatusDeEnvio(st);
+          }
           const messages = change.value?.messages || [];
           for (const msg of messages) {
             const messageId = msg.id as string;
@@ -233,6 +244,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 await applyContactSignals(senderId, text);
                 await orchestrator.processMessage(senderId, text, senderId);
                 await notifyIncoming(senderId, text, nameByWaId[senderId]);
+                // Cliente escrevendo o dia todo = relógio pra lembrar o dono
+                // antes da janela de 24h dele fechar (não há cron de minuto).
+                await lembrarJanelaDono(whatsappClient);
               } catch (procErr) {
                 logger.error({ error: procErr, messageId }, "Erro ao processar msg de texto");
               }

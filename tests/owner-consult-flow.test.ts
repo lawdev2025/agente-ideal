@@ -25,17 +25,22 @@ vi.mock("../src/db/supabase-client", () => ({
 }));
 
 process.env.CONSULTA_DONO_EM_TESTE = "1";
-import { consultarDono, tratarMensagemDoDono, SESSAO_DONO_MS } from "../src/handoff/owner-consult";
+import { consultarDono, tratarMensagemDoDono, lembrarJanelaDono, SESSAO_DONO_MS, MODELO_AVISO_DONO } from "../src/handoff/owner-consult";
 
 // Números fictícios: o repositório é público.
 const DONO = "5591900000000";
 const RODRIGO = "5591911111111";
 const ANA = "5591922222222";
 let enviados: { to: string; text: string }[];
+let modelos: { to: string; nome: string }[];
 let n = 0;
 const wa: any = {
   sendMessage: async (to: string, text: string) => {
     enviados.push({ to, text });
+    return { messageId: `wamid.${++n}` };
+  },
+  sendTemplate: async (to: string, nome: string) => {
+    modelos.push({ to, nome });
     return { messageId: `wamid.${++n}` };
   },
 };
@@ -67,6 +72,7 @@ beforeEach(() => {
   store.set(`perfil:${RODRIGO}`, "Rodrigo");
   store.set(`perfil:${ANA}`, "Ana");
   enviados = [];
+  modelos = [];
   resumeBot.mockClear();
 });
 
@@ -137,5 +143,48 @@ describe("consulta ao dono", () => {
     enviados = [];
     await tratarMensagemDoDono(deps, { dono: DONO, texto: "diz que sim", citadaWamid: wamid });
     expect(enviados[0]).toEqual({ to: ANA, text: "Sim, pode trazer na segunda. 😊" });
+  });
+
+  it("lembra o dono ~2h antes da janela de 24h fechar, uma vez só", async () => {
+    store.set("consultor_visto_em", String(Date.now() - 23 * 60 * 60_000));
+    expect(await lembrarJanelaDono(wa, { forcar: true })).toBe(true);
+    expect(enviados[0].to).toBe(DONO);
+    expect(enviados[0].text).toContain("Responda qualquer coisa aqui");
+    expect(await lembrarJanelaDono(wa, { forcar: true })).toBe(false);
+    expect(enviados).toHaveLength(1);
+  });
+
+  it("não lembra cedo demais nem depois de fechada", async () => {
+    store.set("consultor_visto_em", String(Date.now() - 10 * 60 * 60_000));
+    expect(await lembrarJanelaDono(wa, { forcar: true })).toBe(false);
+    store.set("consultor_visto_em", String(Date.now() - 25 * 60 * 60_000));
+    expect(await lembrarJanelaDono(wa, { forcar: true })).toBe(false);
+    expect(enviados).toHaveLength(0);
+  });
+
+  it("janela fechada + dúvida nova: chama o dono pelo modelo, no máximo a cada 3h", async () => {
+    store.set("consultor_visto_em", String(Date.now() - 30 * 60 * 60_000));
+    await consultarDono(wa, { cliente: RODRIGO, motivo: "Pediu atendente", history: history("Transferência") });
+    await consultarDono(wa, { cliente: ANA, motivo: "Pediu atendente", history: history("Histórico") });
+    expect(enviados).toHaveLength(0);
+    expect(modelos).toEqual([{ to: DONO, nome: MODELO_AVISO_DONO }]);
+  });
+
+  it("janela aberta mas atendimento de 1h fechado: espera a próxima mensagem do dono", async () => {
+    store.set("consultor_visto_em", String(Date.now() - 3 * 60 * 60_000));
+    await consultarDono(wa, { cliente: RODRIGO, motivo: "Pediu atendente", history: history("Transferência") });
+    expect(enviados).toHaveLength(0);
+    expect(modelos).toHaveLength(0);
+  });
+
+  it("erro ao montar a lista volta pro dono em vez de silêncio", async () => {
+    await consultarDono(wa, { cliente: RODRIGO, motivo: "Pediu atendente", history: history("Transferência") });
+    store.set(`consulta:quebrada`, "{json ruim"); // não derruba: é ignorada
+    const quebraLista = { ...wa, sendMessage: async (to: string, text: string) => {
+      if (text.startsWith("📋")) throw new Error("boom");
+      return wa.sendMessage(to, text);
+    } };
+    await tratarMensagemDoDono({ ...deps, wa: quebraLista }, { dono: DONO, texto: "oi" });
+    expect(store.get("consultor_ultimo_erro")).toContain("boom");
   });
 });

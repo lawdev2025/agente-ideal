@@ -292,6 +292,8 @@ export async function consultarDono(
     const ate = await sessaoAte();
     if (Date.now() >= ate) {
       logger.info({ cliente: p.cliente }, "consulta: atendimento do dono fechado — fica pendente");
+      // Janela de 24h já fechou: só um MODELO aprovado chega até o dono.
+      if (!(await janelaDoDonoAberta())) await chamarDonoPorModelo(wa, dono);
       return;
     }
     const r = await wa.sendMessage(dono, textoDoAviso(c, ate));
@@ -299,6 +301,121 @@ export async function consultarDono(
     logger.info({ cliente: p.cliente }, "consulta: dúvida enviada ao dono na hora");
   } catch (err) {
     logger.warn({ err }, "consulta: falhou (ignorado)");
+  }
+}
+
+// ── janela de 24h do dono: lembrete antes de fechar e modelo depois ─────────
+//
+// O WhatsApp só deixa mandar texto livre pra quem escreveu nas últimas 24h.
+// Fechou, o dono para de receber as dúvidas sem perceber (pedido do dono,
+// 24/12/2026: "me avise quando o sistema parar antes das 24h"). Duas defesas:
+//   1. LEMBRETE ~2h antes de fechar: "responda qualquer coisa pra manter".
+//      Sem cron de minuto no plano grátis, ele é checado em toda mensagem de
+//      cliente que chega (o dia todo), na rodada de campanha e no GitHub
+//      Actions. Uma vez por janela.
+//   2. Fechou e chegou dúvida nova: manda o MODELO aprovado (o único tipo de
+//      mensagem que sai fora da janela). O dono responde e a lista chega.
+
+const KEY_LEMBRETE = "consultor_lembrete_para";
+const KEY_MODELO = "consultor_template";
+const KEY_MODELO_EM = "consultor_template_em";
+const JANELA_META_MS = 24 * 60 * 60_000;
+const LEMBRETE_ANTES_MS = 2 * 60 * 60_000;
+// Folga: perto do fim a Meta já pode recusar o texto livre.
+const JANELA_FOLGA_MS = 10 * 60_000;
+// Nome do modelo que o dono cria no painel (Utilidade, sem variáveis).
+export const MODELO_AVISO_DONO = "aviso_pendencias";
+const MODELO_INTERVALO_MS = 3 * 60 * 60_000;
+const LEMBRETE_CHECAGEM_MS = 5 * 60_000;
+
+async function janelaDoDonoAberta(): Promise<boolean> {
+  const visto = Number((await ler(KEY_VISTO)) || 0);
+  return Date.now() < visto + JANELA_META_MS - JANELA_FOLGA_MS;
+}
+
+let ultimaChecagemLembrete = 0;
+
+/**
+ * Lembra o dono antes da janela de 24h fechar. Barato de chamar a toda hora:
+ * lê o banco no máximo a cada 5 min por instância. Nunca lança.
+ */
+export async function lembrarJanelaDono(wa: WhatsAppClient, opts: { forcar?: boolean } = {}): Promise<boolean> {
+  try {
+    if (!isSupabaseEnabled() || emTesteSemPermissao()) return false;
+    if (!opts.forcar && Date.now() - ultimaChecagemLembrete < LEMBRETE_CHECAGEM_MS) return false;
+    ultimaChecagemLembrete = Date.now();
+
+    const dono = await getDonoWaId();
+    const visto = Number((await ler(KEY_VISTO)) || 0);
+    if (!dono || !visto) return false;
+    const fecha = visto + JANELA_META_MS;
+    const falta = fecha - Date.now();
+    if (falta <= JANELA_FOLGA_MS || falta > LEMBRETE_ANTES_MS) return false;
+    if ((await ler(KEY_LEMBRETE)) === String(visto)) return false;
+
+    await gravar(KEY_LEMBRETE, String(visto));
+    const pend = (await listarAbertas()).length;
+    await wa.sendMessage(
+      dono,
+      `⏰ Às *${hora(fecha)}* o WhatsApp fecha o nosso canal (regra das 24h): depois disso eu não consigo mais te mandar as dúvidas dos clientes.\n\n` +
+        `*Responda qualquer coisa aqui* para manter aberto por mais 24h.` +
+        (pend ? `\n\nVocê tem ${pend} pendência${pend > 1 ? "s" : ""} agora.` : "")
+    );
+    logger.info({ fecha }, "consulta: lembrete da janela de 24h enviado ao dono");
+    return true;
+  } catch (err) {
+    logger.warn({ err }, "consulta: lembrete da janela falhou");
+    return false;
+  }
+}
+
+/** Janela fechada: chama o dono pelo modelo aprovado (no máximo a cada 3h). */
+async function chamarDonoPorModelo(wa: WhatsAppClient, dono: string): Promise<void> {
+  try {
+    const ultimo = Number((await ler(KEY_MODELO_EM)) || 0);
+    if (Date.now() - ultimo < MODELO_INTERVALO_MS) return;
+    const modelo = (await ler(KEY_MODELO)) || MODELO_AVISO_DONO;
+    await gravar(KEY_MODELO_EM, String(Date.now()));
+    await wa.sendTemplate(dono, modelo, "pt_BR", []);
+    logger.info({ modelo }, "consulta: dono chamado por modelo (janela fechada)");
+  } catch (err) {
+    // Quase sempre: o modelo ainda não foi criado/aprovado no painel.
+    logger.warn({ err }, "consulta: não consegui chamar o dono por modelo");
+    await registrarErroDono(`Modelo "${MODELO_AVISO_DONO}" não saiu: ${mensagemDeErro(err)}`);
+  }
+}
+
+// ── diagnóstico: falhas de entrega pro dono ficam registradas ───────────────
+
+const KEY_ULTIMO_ERRO = "consultor_ultimo_erro";
+
+function mensagemDeErro(err: unknown): string {
+  const e = err as any;
+  return String(e?.response?.data?.error?.message || e?.message || err).slice(0, 300);
+}
+
+async function registrarErroDono(texto: string): Promise<void> {
+  try {
+    await gravar(KEY_ULTIMO_ERRO, JSON.stringify({ em: Date.now(), erro: texto }));
+  } catch {
+    /* diagnóstico é best-effort */
+  }
+}
+
+/**
+ * Status assíncrono da Meta (webhook `statuses`). A Meta aceita o envio e só
+ * depois avisa que falhou — sem isto a falha some calada. Nunca lança.
+ */
+export async function registrarStatusDeEnvio(st: any): Promise<void> {
+  try {
+    if (st?.status !== "failed" || !isSupabaseEnabled() || emTesteSemPermissao()) return;
+    const erro = (st.errors || [])
+      .map((e: any) => `${e.code} ${e.title || ""} ${e.error_data?.details || ""}`.trim())
+      .join("; ");
+    logger.warn({ recipient: st.recipient_id, erro }, "WhatsApp: mensagem não entregue");
+    if (await ehDono(String(st.recipient_id || ""))) await registrarErroDono(`Entrega falhou: ${erro}`);
+  } catch {
+    /* best-effort */
   }
 }
 
@@ -444,8 +561,30 @@ export async function tratarMensagemDoDono(
   deps: { wa: WhatsAppClient; repo: StateRepository; llm: LLMProvider },
   p: { dono: string; texto: string; citadaWamid?: string }
 ): Promise<void> {
+  // 24/12/2026: o "oi" do dono não teve resposta nenhuma e não havia como saber
+  // por quê. Qualquer erro aqui agora volta pro dono e fica registrado.
+  try {
+    await tratarMensagemDoDonoSemProtecao(deps, p);
+  } catch (err) {
+    const erro = mensagemDeErro(err);
+    logger.error({ err }, "consulta: erro ao tratar mensagem do dono");
+    await registrarErroDono(`Mensagem do dono: ${erro}`);
+    await deps.wa
+      .sendMessage(p.dono, `⚠️ Recebi sua mensagem, mas deu um erro ao montar as pendências: ${erro}\n\nTente de novo em 1 minuto.`)
+      .catch(() => {});
+  }
+}
+
+async function tratarMensagemDoDonoSemProtecao(
+  deps: { wa: WhatsAppClient; repo: StateRepository; llm: LLMProvider },
+  p: { dono: string; texto: string; citadaWamid?: string }
+): Promise<void> {
   const { wa, llm } = deps;
-  const avisar = (t: string) => wa.sendMessage(p.dono, t).catch((err) => logger.warn({ err }, "consulta: resposta ao dono falhou"));
+  const avisar = (t: string) =>
+    wa.sendMessage(p.dono, t).catch(async (err) => {
+      logger.warn({ err }, "consulta: resposta ao dono falhou");
+      await registrarErroDono(`Envio ao dono falhou: ${mensagemDeErro(err)}`);
+    });
 
   const agora = Date.now();
   const ate = agora + SESSAO_DONO_MS;

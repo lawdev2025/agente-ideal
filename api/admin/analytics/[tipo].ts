@@ -6,6 +6,7 @@ import { StateRepository } from "../../../src/state/repository";
 import { WhatsAppClient } from "../../../src/whatsapp/client";
 import { config } from "../../../src/config";
 import { logger } from "../../../src/logger";
+import { lembrarJanelaDono } from "../../../src/handoff/owner-consult";
 
 // Duas leituras do painel numa função só: /api/admin/analytics/topics e
 // /api/admin/analytics/templates.
@@ -766,6 +767,9 @@ function autorizadoNoWorker(req: VercelRequest, res: VercelResponse): boolean {
 async function handleCampanhaWorker(req: VercelRequest, res: VercelResponse) {
   if (!autorizadoNoWorker(req, res)) return;
   const sb = getSupabase();
+  // O GitHub Actions chama esta rota: aproveita pra lembrar o dono antes da
+  // janela de 24h dele fechar (owner-consult.ts).
+  await lembrarJanelaDono(novoClienteWhatsApp(), { forcar: true });
   const r = await rodadaDeEnvio(sb, Date.now() + ORCAMENTO_MS);
   if (r.continuar) await passarBastao(req);
   logger.info({ ...r }, "Rodada de campanha");
@@ -821,6 +825,7 @@ async function handleCampanhaStatus(req: VercelRequest, res: VercelResponse) {
       .limit(8);
     const camps = (data || []) as any[];
     const religou = await religarSeParado(req, sb, camps);
+    await lembrarJanelaDono(novoClienteWhatsApp());
     const comContagem = await Promise.all(
       camps.map(async (c) => ({ ...c, ...(await contarEnvios(sb, c.id)), total: c.total }))
     );

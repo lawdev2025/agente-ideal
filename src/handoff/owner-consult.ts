@@ -190,7 +190,7 @@ function rotulo(c: Consulta): string {
 /** Aviso de UMA dúvida nova, mandado na hora com o atendimento aberto. */
 export function textoDoAviso(c: Consulta, sessaoAte?: number): string {
   const fecha =
-    sessaoAte && sessaoAte - Date.now() < 15 * 60_000
+    sessaoAte && sessaoAte > Date.now() && sessaoAte - Date.now() < 15 * 60_000
       ? `\n\n⏳ Seu atendimento fecha às ${hora(sessaoAte)}. Depois disso guardo as próximas até você mandar mensagem.`
       : "";
   return (
@@ -265,7 +265,16 @@ async function marcarRespondida(cliente: string): Promise<void> {
  */
 export async function consultarDono(
   wa: WhatsAppClient,
-  p: { cliente: string; motivo: string; history: Msg[] }
+  p: {
+    cliente: string;
+    motivo: string;
+    history: Msg[];
+    /**
+     * Avisa o dono NA HORA mesmo com o atendimento de 1h fechado (basta a
+     * janela de 24h aberta). Ex.: pergunta de valor na matrícula online.
+     */
+    urgente?: boolean;
+  }
 ): Promise<void> {
   try {
     if (!isSupabaseEnabled() || emTesteSemPermissao()) return;
@@ -291,10 +300,13 @@ export async function consultarDono(
 
     const ate = await sessaoAte();
     if (Date.now() >= ate) {
-      logger.info({ cliente: p.cliente }, "consulta: atendimento do dono fechado — fica pendente");
-      // Janela de 24h já fechou: só um MODELO aprovado chega até o dono.
-      if (!(await janelaDoDonoAberta())) await chamarDonoPorModelo(wa, dono);
-      return;
+      const janela = await janelaDoDonoAberta();
+      if (!(p.urgente && janela)) {
+        logger.info({ cliente: p.cliente }, "consulta: atendimento do dono fechado — fica pendente");
+        // Janela de 24h já fechou: só um MODELO aprovado chega até o dono.
+        if (!janela) await chamarDonoPorModelo(wa, dono);
+        return;
+      }
     }
     const r = await wa.sendMessage(dono, textoDoAviso(c, ate));
     await gravar(P_MSG + r.messageId, id);

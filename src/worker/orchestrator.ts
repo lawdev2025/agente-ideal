@@ -74,6 +74,14 @@ import {
 import { recordJevShadow, recordSatisfaction, recordAlerta } from "../learning/jev-shadow";
 import { avaliarAlerta, contarRepeticoes, ehRespostaAutomatica } from "./jev-alert";
 import { consultarDono, MARCADOR_RETOMADA } from "../handoff/owner-consult";
+import {
+  matriculaOnlineAtiva,
+  ehInteresseMatricula,
+  MATRICULA_ONLINE_REPLY,
+  MATRICULA_ONLINE_VALOR_REPLY,
+  MATRICULA_ONLINE_VALOR_DE_NOVO_REPLY,
+  MATRICULA_ONLINE_LEMBRETE_REPLY,
+} from "../kb/matricula-online";
 import { loadActiveDirectResponses, DirectResponse } from "../kb/direct-responses";
 
 export interface ConversationMessage {
@@ -314,6 +322,40 @@ export class MessageOrchestrator {
         await this.whatsappClient.sendMessage(studentId, PASSAPORTE_IDEAL_REPLY);
         await this.recordTurnOutcome(userMessage, true);
         return;
+      }
+
+      // MATRÍCULA ONLINE DE FIM DE ANO (kb/matricula-online.ts): só nos dois
+      // períodos do painel online (24-27/12 e 31/12-03/01). Interesse em
+      // matricular → mensagem especial com o link. Pergunta de VALOR → link +
+      // "a coordenação te responde" e a dúvida vai NA HORA pro WhatsApp do dono.
+      // Antes da regra presencial de valores: com o colégio em recesso, "venha
+      // à unidade" não serve. Fora dos períodos, nada disto roda.
+      if (matriculaOnlineAtiva() && !mentionsSeletiva(userMessage)) {
+        const perguntaValor = isPriceOrMaterialQuestion(userMessage);
+        if ((perguntaValor || ehInteresseMatricula(userMessage)) && !(await this.stateRepository.isBotPaused(studentId))) {
+          const jaFoi = (c: string) => conversationHistory.some((m) => m.role === "assistant" && m.content === c);
+          let reply: string;
+          if (perguntaValor) {
+            trace.route = "matricula_online_valor";
+            reply = jaFoi(MATRICULA_ONLINE_VALOR_REPLY) ? MATRICULA_ONLINE_VALOR_DE_NOVO_REPLY : MATRICULA_ONLINE_VALOR_REPLY;
+          } else {
+            trace.route = "matricula_online";
+            reply = jaFoi(MATRICULA_ONLINE_REPLY) ? MATRICULA_ONLINE_LEMBRETE_REPLY : MATRICULA_ONLINE_REPLY;
+          }
+          logger.info({ studentId, route: trace.route }, "Matrícula online de fim de ano");
+          await this.stateRepository.appendMessage(conversationId, "assistant", reply);
+          await this.whatsappClient.sendMessage(studentId, reply);
+          if (perguntaValor) {
+            await consultarDono(this.whatsappClient, {
+              cliente: studentId,
+              motivo: "Perguntou VALORES (matrícula online de fim de ano)",
+              history: conversationHistory,
+              urgente: true,
+            });
+          }
+          await this.recordTurnOutcome(userMessage, true);
+          return;
+        }
       }
 
       // SELETIVA ENCERRADA (25/09/2026): todo assunto de Seletiva vira uma de

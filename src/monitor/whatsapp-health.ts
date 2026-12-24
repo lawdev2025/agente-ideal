@@ -127,7 +127,10 @@ export async function acompanharStatusDoWhatsApp(st: any): Promise<void> {
       return;
     }
 
-    if (st.status === "delivered" || st.status === "read") {
+    // Só "delivered" prova que um envio NOVO funcionou: "read" pode chegar a
+    // qualquer hora de uma mensagem antiga (de antes da parada) e daria um
+    // falso "voltou".
+    if (st.status === "delivered") {
       // Entrega acontece o tempo todo: só consulta o banco 1x/min por instância.
       if (paradoEmCache && !paradoEmCache.parado && Date.now() - paradoEmCache.at < CHECAGEM_RECUPERACAO_MS) return;
       const anterior = await ler(KEY_PARADO);

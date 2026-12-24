@@ -23,6 +23,7 @@ import {
   registrarStatusDeEnvio,
   lembrarJanelaDono,
 } from "../src/handoff/owner-consult";
+import { acompanharStatusDoWhatsApp } from "../src/monitor/whatsapp-health";
 
 // Vercel exige `export const config` no top-level pra disable bodyParser
 // (precisamos do raw body pra validar a assinatura HMAC do webhook Meta).
@@ -187,6 +188,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           // avisa que falhou. Registrado pra falha não sumir calada.
           for (const st of change.value?.statuses || []) {
             await registrarStatusDeEnvio(st);
+            // Erro de CONTA (pagamento, bloqueio, token): alarme por Telegram
+            // e push, porque o WhatsApp está fora (src/monitor/whatsapp-health.ts).
+            await acompanharStatusDoWhatsApp(st);
           }
           const messages = change.value?.messages || [];
           for (const msg of messages) {

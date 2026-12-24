@@ -1152,6 +1152,7 @@ async function initConnection() {
 
         statusText.textContent = 'Conectado ao Supabase';
         statusIndicator.className = 'status-indicator online';
+        iniciarFaixaWhatsApp();
         return true;
     } catch (err) {
         statusText.textContent = 'Erro de Conexão';
@@ -1160,6 +1161,36 @@ async function initConnection() {
         _sb = null;
         return false;
     }
+}
+
+// ── Faixa "WhatsApp parado" ───────────────────────────────────────────────────
+// O monitor do servidor (src/monitor/whatsapp-health.ts) grava em bot_state
+// quando a Meta para de entregar por problema da CONTA (pagamento, bloqueio,
+// token). Enquanto durar, o painel mostra uma faixa vermelha no topo.
+let faixaWhatsAppTimer = null;
+async function atualizarFaixaWhatsApp() {
+    if (!_sb) return;
+    let faixa = document.getElementById('faixa-whatsapp');
+    try {
+        const { data } = await _sb.from('bot_state').select('value').eq('key', 'monitor_whatsapp_parado').maybeSingle();
+        if (!data || !data.value) { if (faixa) faixa.remove(); return; }
+        const p = JSON.parse(data.value);
+        if (!faixa) {
+            faixa = document.createElement('div');
+            faixa.id = 'faixa-whatsapp';
+            faixa.className = 'faixa-whatsapp';
+            document.body.prepend(faixa);
+        }
+        const como = p.codigo === 131042
+            ? ' Resolva em Meta Business → Faturamento: pague o valor pendente da conta do WhatsApp.'
+            : '';
+        faixa.textContent = `🚨 O WhatsApp do colégio parou de entregar mensagens desde ${fmtDataHora(p.desde)}: ${p.motivo} (erro ${p.codigo}). `
+            + `O bot recebe, mas ninguém recebe as respostas.${como}`;
+    } catch (e) { /* tabela/permite: sem faixa */ }
+}
+function iniciarFaixaWhatsApp() {
+    atualizarFaixaWhatsApp();
+    if (!faixaWhatsAppTimer) faixaWhatsAppTimer = setInterval(atualizarFaixaWhatsApp, 60000);
 }
 
 // Classifica mensagens do Supabase em categorias de assunto para o donut.

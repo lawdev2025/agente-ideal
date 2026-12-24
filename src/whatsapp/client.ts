@@ -1,6 +1,7 @@
 import axios, { AxiosInstance } from "axios";
 import { logger } from "../logger";
 import { config } from "../config";
+import { acompanharErroDeEnvio } from "../monitor/whatsapp-health";
 
 /**
  * Brasil tem 13 digitos pra celular (55 + AA + 9 + 8 digitos) mas o wa_id
@@ -115,6 +116,8 @@ export class WhatsAppClient {
       };
     } catch (error) {
       logger.error({ error, to }, "Error sending WhatsApp message");
+      // Recusa imediata por problema da CONTA (token vencido etc.) = alarme.
+      await acompanharErroDeEnvio(error);
       throw error;
     }
   }
@@ -176,6 +179,7 @@ export class WhatsAppClient {
       // número inválido). Repassamos a mensagem pra campanha registrar o motivo.
       const detalhe = error?.response?.data?.error?.message || error?.message || "erro desconhecido";
       logger.error({ to, template, detalhe }, "Erro ao enviar template");
+      await acompanharErroDeEnvio(error);
       throw new Error(detalhe);
     }
   }
